@@ -39,9 +39,11 @@ DECODO_LAT / DECODO_LON，否则拒绝启动（不猜）。
     未知城市须在 decodo.env 给 DECODO_LAT / DECODO_LON，
     否则拒绝启动，不猜位置）；
   - 实际 IP 时区 == DECODO_TZ。
-任一不满足（或地理查询确认不了）就丢弃该 session、轮换下一个
-再校验，最多试 5 个 session；仍不合格则 fail-closed 报错，
-绝不让 Anthropic 流量走区域外/未确认的 IP，更不回落机房 IP。
+区域真不合格就丢弃该 session、轮换下一个再校验，整个操作
+（含 502 轮换）共用统一预算最多试 5 个 session；geo 查询暂时
+失败（网络/限流）不轮换、不烧好 session，但同样 fail-closed。
+validated 标记有 600 秒 TTL，过期重新查 geo。校验返回
+generation 快照，认证头按快照生成，防校验-使用竞态。
 校验结果（距离、城市、国家）写进 tz-sync-status.json。
 
 session_iplock 语义（Decodo 官方）：锁定 IP 下线后不自动换 IP，
@@ -49,9 +51,14 @@ CONNECT 直接 502 "session has ended"，整个 sessionduration 内都如此。
 2026-12-30 实测：锁定 IP 下线后全线 502，换新 session 名立刻恢复。
 因此本脚本在 Decodo 返回 502 时自动
 轮换 session 名（generation+1，持久化到 decodo-session.json）并重试，
-最多 3 次；仍失败才 fail-closed 报错，绝不回落到机房 IP。
+共 3 次 CONNECT 尝试（不是首次+3 次重试）；仍失败 fail-closed，
+绝不回落到机房 IP。geo 数据源走 HTTPS（ipapi.co）。
+已知残余风险：Decodo 网关 CONNECT 的 Basic 认证经本地 egress
+明文发送（网关不支持 TLS 时无法避免，egress 应为可信本地代理）；
+改系统时区是全局操作，影响同宿主其他应用，部署前须确认授权。
 """
 import os, socket, base64, threading, select, sys, json, time, subprocess, math
+import re, ssl, stat, tempfile
 from urllib.parse import urlsplit
 
 DEFAULT_EGRESS = ("127.0.0.1", 3128)  # decodo.env 的 EGRESS_PROXY 可覆盖
@@ -105,6 +112,23 @@ CITY_ANCHOR = {
 }
 DEFAULT_MAX_DISTANCE_KM = 150.0
 MAX_SESSION_TRIES = 5  # 区域校验最多轮换试几个 session，仍不合格 fail-closed
+VALIDATION_TTL_SEC = 600  # validated 标记时效，过期必须重新查 geo
+VALIDATION_FAILURE_COOLDOWN_SEC = 20  # 校验失败负缓存，避免每连接打爆 geo
+GEO_HOST = "ipapi.co"  # HTTPS geo 数据源（受认证传输，不用明文 HTTP）
+TZ_ALIASES = {"Asia/Calcutta": "Asia/Kolkata",
+              "Europe/Kiev": "Europe/Kyiv"}
+CITY_ALIASES = {"sanfrancisco": "san_francisco"}
+TARGETING_KEYS = {"country", "city", "state", "zip", "asn", "session",
+                  "session_iplock", "sessionduration"}
+
+
+class GeoTransientError(ConnectionError):
+    """geo 查询暂时失败（网络/限流/数据源异常）：不是区域不合格，
+    不得据此轮换 session 烧掉好 IP，但仍 fail-closed 不放行。"""
+
+
+class SessionDeadError(ConnectionError):
+    """当前 session 的 CONNECT 返回 502（iplock IP 下线）：可轮换。"""
 
 def haversine_km(lat1, lon1, lat2, lon2):
     r = 6371.0
@@ -119,19 +143,85 @@ def log(msg):
 
 def load_env():
     env = {}
+    try:
+        st = os.stat(ENV_PATH)
+    except OSError:
+        raise SystemExit(
+            f"凭据文件不存在：{ENV_PATH}（须含 DECODO_USER/DECODO_PASS，"
+            "权限 0600），拒绝启动。")
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit(f"凭据路径不是普通文件：{ENV_PATH}，拒绝启动。")
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        raise SystemExit(
+            f"凭据文件权限过宽：{ENV_PATH} 是 "
+            f"{oct(stat.S_IMODE(st.st_mode))}，须 chmod 600 后再启动。")
+    if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+        raise SystemExit(
+            f"凭据文件属主与运行用户不一致：{ENV_PATH}，拒绝启动。")
     with open(ENV_PATH) as f:
         for line in f:
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
-                env[k.strip()] = v.strip().strip('"').strip("'")
+                k = k.strip()
+                v = v.strip()
+                # 行尾注释：非凭据值去掉 " #..."；密码/用户名原样保留
+                if k not in ("DECODO_USER", "DECODO_PASS"):
+                    v = re.split(r"\s+#", v, maxsplit=1)[0].strip()
+                env[k] = v.strip('"').strip("'")
     return env
+
+def parse_targeting(user):
+    """按 '-' 切键值对解析 Decodo 用户名 targeting，避免子串误判
+    （country-us 不应匹配 country-usa，city-paris 不应匹配 city-parisxxx）。
+    返回 {key: value}，无 targeting 返回 {}。"""
+    parts = user.split("-")
+    out = {}
+    i = 0
+    while i < len(parts) - 1:
+        if parts[i] in TARGETING_KEYS:
+            out[parts[i]] = parts[i + 1]
+            i += 2
+        else:
+            i += 1
+    return out
+
+
+def atomic_write_json(path, obj):
+    """唯一临时名 + fsync + os.replace，防并发踩踏与崩溃半写。"""
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(
+        dir=directory, prefix=".tmp-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        dfd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
 
 def load_config():
     env = load_env()
     # 城市是通配：只改 DECODO_CITY，国家/时区/锚点/session 全跟随。
     # 巴黎只是缺省示例，不是写死的检测区域。
-    city = env.get("DECODO_CITY", "paris").strip().lower()
+    city = env.get("DECODO_CITY", "").strip().lower() or "paris"
+    city = re.sub(r"[\s-]+", "_", city)
+    city = CITY_ALIASES.get(city, city)
+    if not re.fullmatch(r"[a-z_]+", city):
+        raise SystemExit(
+            f"DECODO_CITY={city!r} 不合法（只允许小写字母和下划线，"
+            "空格/连字符会规范化为下划线），拒绝启动。")
     country = env.get("DECODO_COUNTRY", "").strip().lower() \
         or CITY_COUNTRY.get(city, "")
     if not country:
@@ -158,25 +248,46 @@ def load_config():
     egress = DEFAULT_EGRESS
     egress_s = env.get("EGRESS_PROXY", "").strip()
     if egress_s:
-        host, _, port_s = egress_s.rpartition(":")
         try:
-            egress = (host, int(port_s))
-            if not host or not (0 < egress[1] < 65536):
+            if egress_s.startswith("["):
+                host, _, rest = egress_s[1:].partition("]")
+                if not rest.startswith(":"):
+                    raise ValueError
+                egress = (host, int(rest[1:]))
+            else:
+                host, _, port_s = egress_s.rpartition(":")
+                egress = (host, int(port_s))
+            if not egress[0] or not (0 < egress[1] < 65536):
                 raise ValueError
         except ValueError:
             raise SystemExit(
-                f"EGRESS_PROXY={egress_s} 不是 host:port，拒绝启动。")
+                f"EGRESS_PROXY={egress_s} 不是 host:port"
+                "（IPv6 用 [::1]:3128），拒绝启动。")
     session = env.get("DECODO_SESSION", "").strip() or \
         f"bridge{city.replace('_', '')}1"
+    if not re.fullmatch(r"[A-Za-z0-9]+", session):
+        raise SystemExit(
+            "DECODO_SESSION 只允许字母和数字（连字符会破坏 Decodo "
+            "用户名分隔语法），拒绝启动。")
     # 区域校验锚点与半径：轮换 IP 必须在指定区域或附近，不能太远
     anchor = CITY_ANCHOR.get(city)
     lat_s, lon_s = env.get("DECODO_LAT", "").strip(), \
         env.get("DECODO_LON", "").strip()
-    if lat_s or lon_s:
+    if bool(lat_s) != bool(lon_s):
+        raise SystemExit(
+            "DECODO_LAT 与 DECODO_LON 必须同时给出，拒绝启动。")
+    if lat_s and lon_s:
         try:
             anchor = (float(lat_s), float(lon_s))
         except ValueError:
             raise SystemExit("DECODO_LAT/DECODO_LON 必须是数字坐标，拒绝启动。")
+        if not all(math.isfinite(x) for x in anchor):
+            raise SystemExit("DECODO_LAT/DECODO_LON 必须是有限数字，拒绝启动。")
+        known = CITY_ANCHOR.get(city)
+        if known and haversine_km(known[0], known[1],
+                                  anchor[0], anchor[1]) > 50:
+            log(f"WARNING 显式锚点距已知城市 {city} 超过 50km，"
+                "区域校验将按显式锚点走，请确认不是配错城市。")
     if not anchor or not (-90 <= anchor[0] <= 90 and -180 <= anchor[1] <= 180):
         raise SystemExit(
             f"DECODO_CITY={city} 不在 CITY_ANCHOR 表内且未给有效的 "
@@ -186,22 +297,37 @@ def load_config():
                                 or DEFAULT_MAX_DISTANCE_KM)
     except ValueError:
         raise SystemExit("DECODO_MAX_DISTANCE_KM 必须是数字，拒绝启动。")
-    if not (0 < max_distance_km <= 2000):
+    if not math.isfinite(max_distance_km) \
+            or not (0 < max_distance_km <= 2000):
         raise SystemExit(
             f"DECODO_MAX_DISTANCE_KM={max_distance_km} 不合理（须 0-2000），拒绝启动。")
-    user, pw = env["DECODO_USER"], env["DECODO_PASS"]
+    if max_distance_km > 500:
+        log(f"WARNING DECODO_MAX_DISTANCE_KM={max_distance_km} 远大于"
+            "缺省 150km，区域范围实际已放宽到大区级别。")
+    user = env.get("DECODO_USER", "").strip()
+    pw = env.get("DECODO_PASS", "")
+    if not user or not pw:
+        raise SystemExit(
+            "decodo.env 缺 DECODO_USER 或 DECODO_PASS，拒绝启动。")
     # Decodo username targeting syntax:
     # user-<name>-country-<cc>-city-<city>-session_iplock-<s>-sessionduration-1440
     # If dashboard user already contains targeting, use as-is (no rotation);
     # warn if that fixed targeting disagrees with the configured city,
     # because region validation follows the config, not the fixed user.
     fixed_user = None
-    if "country-" in user:
+    targeting = parse_targeting(user)
+    if targeting:
         fixed_user = user
-        if f"country-{country}" not in user or f"city-{city}" not in user:
-            log(f"WARNING DECODO_USER 已含固定 targeting 且与配置 "
-                f"{country}/{city} 不符；区域校验按配置走，"
-                "出口大概率过不了校验并 fail-closed。")
+        # 固定 targeting 与配置矛盾一律拒绝启动，不再只警告；
+        # 固定用户名不能轮换，锁定 IP 下线整个 duration 都会 502。
+        if targeting.get("country", country) != country \
+                or targeting.get("city", city) != city:
+            raise SystemExit(
+                "DECODO_USER 已含固定 targeting 且与配置 "
+                f"{country}/{city} 不符，拒绝启动：请去掉 targeting "
+                "只留基础用户名，或改配置与之完全一致。")
+        log("WARNING DECODO_USER 含固定 targeting：session 无法轮换，"
+            "锁定 IP 下线后将持续 502 直到 sessionduration 到期。")
     else:
         if not user.startswith("user-"):
             user = f"user-{user}"
@@ -217,26 +343,49 @@ def load_session_generation(base_session):
     try:
         with open(SESSION_STATE_PATH) as f:
             state = json.load(f)
-        if state.get("base_session") == base_session:
+    except FileNotFoundError:
+        return 1
+    except Exception as e:
+        # 损坏与不存在必须区分：无声回 generation 1 会复用死 session
+        log(f"ERROR session 状态文件损坏（{e}），回退 generation 1；"
+            "若该 session 已死，502 自愈会再轮换。")
+        return 1
+    if state.get("base_session") == base_session:
+        try:
             return max(1, int(state.get("generation", 1)))
-    except Exception:
-        pass
+        except (TypeError, ValueError):
+            log("ERROR session 状态 generation 非法，回退 1。")
+            return 1
+    log("session 基名已变更（换城市/session），generation 从 1 开始。")
     return 1
 
 def save_session_generation(base_session, generation):
     try:
-        tmp = SESSION_STATE_PATH + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump({"base_session": base_session,
-                       "generation": generation,
-                       "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}, f)
-        os.rename(tmp, SESSION_STATE_PATH)
+        atomic_write_json(SESSION_STATE_PATH,
+                          {"base_session": base_session,
+                           "generation": generation,
+                           "updated_at": time.strftime(
+                               "%Y-%m-%dT%H:%M:%S%z")})
     except OSError as e:
         log(f"ERROR 写 session 状态失败（重启后可能回到旧 session）：{e}")
 
 def valid_tz(tz):
-    return bool(tz) and ".." not in tz and \
-        os.path.isfile(os.path.join("/usr/share/zoneinfo", tz))
+    """只接受合法 IANA zone 标识：拒绝对路径、..、zone.tab 等非 zone
+    文件；realpath 必须落在 zoneinfo 目录内。"""
+    if not tz or tz.startswith("/") or ".." in tz:
+        return False
+    if not re.fullmatch(r"[A-Za-z_+-]+(/[A-Za-z0-9_+-]+){0,2}", tz):
+        return False
+    if tz in ("zone.tab", "zone1979.tab", "tzdata.zi", "leapseconds",
+              "localtime", "posixrules"):
+        return False
+    base = os.path.realpath("/usr/share/zoneinfo")
+    path = os.path.realpath(os.path.join(base, tz))
+    return path.startswith(base + os.sep) and os.path.isfile(path)
+
+
+def canonical_tz(tz):
+    return TZ_ALIASES.get(tz or "", tz or "")
 
 def system_tz():
     """当前系统时区名；读不到返回 ''。"""
@@ -264,30 +413,56 @@ def set_system_tz(tz):
             f"{r.stderr.strip()[:200]}，改走 symlink")
     except Exception as e:
         log(f"timedatectl 不可用（{e}），改走 symlink")
+    if not valid_tz(tz):
+        log(f"ERROR 拒绝把非法时区 {tz!r} 写入系统。")
+        return False
+    tmp = f"/etc/.localtime.tmp-{os.getpid()}-{threading.get_ident()}"
     try:
-        tmp = "/etc/.localtime.tmp"
         try:
             os.unlink(tmp)
         except OSError:
             pass
         os.symlink(os.path.join("/usr/share/zoneinfo", tz), tmp)
-        os.rename(tmp, "/etc/localtime")
-        with open("/etc/timezone", "w") as f:
-            f.write(tz + "\n")
+        os.replace(tmp, "/etc/localtime")
     except OSError as e:
         log(f"ERROR 设置系统时区失败：{e}")
         return False
+    try:
+        fd, ttmp = tempfile.mkstemp(dir="/etc", prefix=".timezone.tmp-")
+        with os.fdopen(fd, "w") as f:
+            f.write(tz + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(ttmp, "/etc/timezone")
+    except OSError as e:
+        # symlink 已改但 /etc/timezone 没写上：部分状态，如实报失败
+        log(f"ERROR /etc/localtime 已切到 {tz} 但写 /etc/timezone "
+            f"失败（部分状态）：{e}")
+        return False
+    if hasattr(time, "tzset"):
+        time.tzset()
     return system_tz() == tz
 
+_status_lock = threading.Lock()
+
+
 def write_status(status):
-    status = dict(status, checked_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"))
-    try:
-        tmp = STATUS_PATH + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(status, f, ensure_ascii=False, indent=1)
-        os.rename(tmp, STATUS_PATH)
-    except OSError as e:
-        log(f"ERROR 写状态文件失败：{e}")
+    """合并写：保留既有字段（如 region_*），不整文件覆盖抹掉证据。"""
+    with _status_lock:
+        merged = {}
+        try:
+            with open(STATUS_PATH) as f:
+                old = json.load(f)
+            if isinstance(old, dict):
+                merged = old
+        except (OSError, ValueError):
+            pass
+        merged.update(status)
+        merged["checked_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        try:
+            atomic_write_json(STATUS_PATH, merged)
+        except OSError as e:
+            log(f"ERROR 写状态文件失败：{e}")
 
 def sync_system_tz(expected_tz, reason, extra=None):
     """确保系统时区 == expected_tz；幂等。返回是否一致。"""
@@ -304,13 +479,21 @@ def sync_system_tz(expected_tz, reason, extra=None):
     else:
         log(f"ERROR 系统时区仍为 {after or '(未知)'}，应为 {expected_tz}"
             f"（{reason}）；需人工处理，见 {STATUS_PATH}")
+    extra = extra or {}
+    # ok 不能只代表时区：区域未确认/不合格时整体 ok 必须为 False
+    overall_ok = ok and extra.get("region_ok", True) is True
     write_status(dict(expected_tz=expected_tz, system_tz=after,
-                      ok=ok, reason=reason, **(extra or {})))
+                      tz_ok=ok, ok=overall_ok, reason=reason, **extra))
     return ok
 
-def read_head(s):
+def read_head(s, total_timeout=20):
     resp = b""
+    deadline = time.monotonic() + total_timeout
     while b"\r\n\r\n" not in resp and len(resp) < 16384:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("读响应头总超时")
+        s.settimeout(remaining)
         c = s.recv(4096)
         if not c:
             break
@@ -318,20 +501,68 @@ def read_head(s):
     head, _, rest = resp.partition(b"\r\n\r\n")
     return head, rest
 
+
+def parse_status_code(head):
+    """严格解析状态行第二字段，子串匹配会误判（如 'HTTP/1.1 502 200'）。"""
+    parts = head.split(b"\r\n")[0].split()
+    if len(parts) >= 2 and parts[0].startswith(b"HTTP/"):
+        try:
+            return int(parts[1])
+        except ValueError:
+            return None
+    return None
+
+
+def normalize_host(host):
+    host = (host or "").strip().lower().rstrip(".")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    return host
+
+
+def parse_authority(target):
+    """校验 CONNECT authority：host:port，无空格/CR/LF，端口合法。
+    返回 (host_normalized, port, authority_for_connect)。"""
+    if not target or any(c in target for c in " \t\r\n/"):
+        raise ValueError(f"非法 CONNECT target：{target!r}")
+    if target.startswith("["):
+        host, _, rest = target[1:].partition("]")
+        if not rest.startswith(":"):
+            raise ValueError(f"CONNECT target 缺端口：{target!r}")
+        port_s = rest[1:]
+        authority = f"[{host}]:{port_s}"
+    else:
+        host, sep, port_s = target.rpartition(":")
+        if not sep or not host:
+            raise ValueError(f"CONNECT target 缺端口：{target!r}")
+        authority = f"{normalize_host(host)}:{port_s}"
+    try:
+        port = int(port_s)
+    except ValueError:
+        raise ValueError(f"CONNECT 端口非法：{target!r}")
+    if not (0 < port < 65536):
+        raise ValueError(f"CONNECT 端口越界：{target!r}")
+    return normalize_host(host), port, authority
+
+
 def connect_via(proxy, target, auth=None, timeout=20):
     s = socket.create_connection(proxy, timeout=timeout)
-    req = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n"
-    if auth:
-        req += f"Proxy-Authorization: Basic {auth}\r\n"
-    s.sendall((req + "\r\n").encode())
-    head, rest = read_head(s)
-    if b" 200" not in head.split(b"\r\n")[0]:
+    try:
+        req = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n"
+        if auth:
+            req += f"Proxy-Authorization: Basic {auth}\r\n"
+        s.sendall((req + "\r\n").encode())
+        head, rest = read_head(s, total_timeout=timeout)
+        if parse_status_code(head) != 200:
+            raise ConnectionError(
+                head.split(b"\r\n")[0].decode(errors="replace"))
+        return s, rest
+    except BaseException:
         s.close()
-        raise ConnectionError(head.split(b"\r\n")[0].decode(errors="replace"))
-    return s, rest
+        raise
 
 def is_anthropic(host):
-    host = (host or "").lower()
+    host = normalize_host(host)
     return host in ANTHROPIC_HOSTS or host.endswith(ANTHROPIC_SUFFIXES)
 
 class Forwarder:
@@ -343,6 +574,9 @@ class Forwarder:
         self.validation_lock = threading.Lock()
         self.last_geo_ip = None
         self.validated_generation = None  # 已通过区域校验的 session generation
+        self.validated_at = 0.0  # monotonic，TTL 过期须重查
+        self.validation_failed_at = 0.0
+        self.validation_failure_reason = None
         self.generation = load_session_generation(cfg["session"])
 
     def __init__(self, port=18080):
@@ -353,21 +587,30 @@ class Forwarder:
         self.srv.listen(50)
         self.port = port
 
-    def current_session(self):
+    def session_name(self, generation):
         # generation 1 用基名本身（兼容历史 session），之后加 -g<N> 后缀
-        if self.generation <= 1:
+        if generation <= 1:
             return self.cfg["session"]
-        return f"{self.cfg['session']}-g{self.generation}"
+        return f"{self.cfg['session']}-g{generation}"
 
-    def auth_header(self):
+    def current_session(self):
+        return self.session_name(self.generation)
+
+    def auth_header(self, generation=None):
         if self.cfg["fixed_user"]:
             user = self.cfg["fixed_user"]
         else:
+            if generation is None:
+                generation = self.generation
             user = (f"{self.cfg['user_prefix']}"
-                    f"-session_iplock-{self.current_session()}"
+                    f"-session_iplock-{self.session_name(generation)}"
                     f"-sessionduration-1440")
         return base64.b64encode(
             f"{user}:{self.cfg['pw']}".encode()).decode()
+
+    def _validated_fresh(self, generation):
+        return self.validated_generation == generation and \
+            time.monotonic() - self.validated_at < VALIDATION_TTL_SEC
 
     def rotate_session(self, failed_generation, reason):
         """轮换 session 名（502 自愈 / 区域校验不合格）。并发下只轮换一次。
@@ -378,6 +621,7 @@ class Forwarder:
             self.generation += 1
             if self.validated_generation == failed_generation:
                 self.validated_generation = None
+                self.validated_at = 0.0
             save_session_generation(self.cfg["session"], self.generation)
             log(f"session 轮换到 {self.current_session()}（{reason}）")
 
@@ -387,9 +631,12 @@ class Forwarder:
         if not geo:
             return False, "地理查询无结果，无法确认区域", None
         try:
+            lat, lon = float(geo["lat"]), float(geo["lon"])
+            if not (math.isfinite(lat) and math.isfinite(lon)
+                    and -90 <= lat <= 90 and -180 <= lon <= 180):
+                return False, "地理坐标非法（NaN/越界），无法确认区域", None
             distance = haversine_km(self.cfg["anchor"][0],
-                                    self.cfg["anchor"][1],
-                                    float(geo["lat"]), float(geo["lon"]))
+                                    self.cfg["anchor"][1], lat, lon)
         except (KeyError, TypeError, ValueError):
             return False, "地理结果缺坐标，无法确认区域", None
         where = (f"{geo.get('city')}, {geo.get('regionName')}, "
@@ -400,30 +647,66 @@ class Forwarder:
         if distance > self.cfg["max_distance_km"]:
             return False, (f"距指定城市 {self.cfg['city']} {distance:.0f}km "
                            f"> 上限 {self.cfg['max_distance_km']:.0f}km：{where}"), distance
-        if geo.get("timezone") != self.cfg["tz"]:
+        if canonical_tz(geo.get("timezone")) != canonical_tz(self.cfg["tz"]):
             return False, (f"时区 {geo.get('timezone')} != 指定 "
                            f"{self.cfg['tz']}：{where}"), distance
         return True, (f"{where}，距 {self.cfg['city']} {distance:.0f}km "
                       f"（上限 {self.cfg['max_distance_km']:.0f}km）"), distance
 
-    def ensure_region_valid(self):
-        """放行 Anthropic 流量前确认当前 session 的出口 IP 在指定区域
-        或附近。已校验过的 generation 直接放行；不合格就轮换 session
-        再校验，最多试 MAX_SESSION_TRIES 个；仍不合格 fail-closed。
-        校验通过同时同步系统时区（换 IP 马上换时区）。"""
-        if self.validated_generation == self.generation:
-            return
+    def ensure_region_valid(self, budget=None):
+        """放行 Anthropic 流量前确认当前 session 出口 IP 在指定区域。
+        返回已校验的 generation 快照，调用方必须用该快照生成认证头，
+        不得校验后再读 current（校验-使用竞态）。
+        - validated 有 TTL，过期重查；
+        - geo 暂时失败：fail-closed 但不轮换（不烧好 session）；
+        - 区域真不合格 / session 已死(502)：轮换再校验；
+        - budget 是统一会话预算 dict {"sessions": n}，嵌套轮换共用，
+          整个操作最多试 MAX_SESSION_TRIES 个 session；
+        - 时区同步失败不放行、不置 validated。"""
+        if budget is None:
+            budget = {"sessions": MAX_SESSION_TRIES}
+        with self.session_lock:
+            generation = self.generation
+        if self._validated_fresh(generation):
+            return generation
+        # 负缓存：刚失败过就别每连接重打 geo（guard 周期会重试）
+        if self.validation_failure_reason and \
+                time.monotonic() - self.validation_failed_at \
+                < VALIDATION_FAILURE_COOLDOWN_SEC:
+            raise ConnectionError(
+                f"家宽出口区域校验失败（冷却中："
+                f"{self.validation_failure_reason}），fail-closed")
         with self.validation_lock:
-            if self.validated_generation == self.generation:
-                return
-            last_reason = "未校验"
-            for _ in range(MAX_SESSION_TRIES):
+            with self.session_lock:
                 generation = self.generation
-                geo = self.egress_geo()
+            if self._validated_fresh(generation):
+                return generation
+            last_reason = "未校验"
+            while budget["sessions"] > 0:
+                budget["sessions"] -= 1
+                with self.session_lock:
+                    generation = self.generation
+                try:
+                    geo = self.egress_geo()
+                except GeoTransientError as e:
+                    last_reason = f"地理查询暂时失败：{e}"
+                    log(f"WARNING {last_reason}；不轮换 session，"
+                        "fail-closed 等下轮重试")
+                    self._note_validation_failure(last_reason)
+                    raise ConnectionError(
+                        f"家宽出口区域无法确认（{last_reason}），"
+                        "fail-closed：不让 Anthropic 流量走未确认 IP")
+                except SessionDeadError as e:
+                    last_reason = f"session 已失效：{e}"
+                    log(f"WARNING {last_reason}，轮换 session")
+                    if self.cfg["fixed_user"] or budget["sessions"] <= 0:
+                        break
+                    self.rotate_session(generation, last_reason)
+                    continue
                 ok, reason, distance = self.validate_geo(geo)
                 extra = {"city": self.cfg["city"],
                          "country": self.cfg["country"],
-                         "session": self.current_session(),
+                         "session": self.session_name(generation),
                          "region_ok": ok,
                          "region_reason": reason,
                          "max_distance_km": self.cfg["max_distance_km"]}
@@ -435,124 +718,209 @@ class Forwarder:
                 if distance is not None:
                     extra["geo_distance_km"] = round(distance, 1)
                 if ok:
-                    self.validated_generation = generation
+                    # 时区同步是硬要求：失败不放行、不置 validated
+                    if not sync_system_tz(
+                            self.expected_tz, "区域校验/换IP即时同步",
+                            extra):
+                        last_reason = "系统时区同步失败"
+                        self._note_validation_failure(last_reason)
+                        raise ConnectionError(
+                            "系统时区与家宽出口时区不一致且同步失败，"
+                            "fail-closed：不放行 Anthropic 流量")
+                    with self.session_lock:
+                        still_current = self.generation == generation
+                        if still_current:
+                            self.validated_generation = generation
+                            self.validated_at = time.monotonic()
+                    if not still_current:
+                        continue  # 校验期间被轮换，校验新 generation
                     self.last_geo_ip = geo.get("query")
+                    self.validation_failure_reason = None
                     log(f"区域校验通过：{reason}")
-                    sync_system_tz(self.expected_tz, "区域校验/换IP即时同步",
-                                   extra)
-                    return
+                    return generation
                 last_reason = reason
                 log(f"WARNING 区域校验不合格，丢弃该 IP：{reason}")
                 sync_system_tz(self.expected_tz, "区域校验不合格", extra)
-                if self.cfg["fixed_user"]:
-                    break  # 固定 targeting 无法轮换，只能 fail-closed
+                if self.cfg["fixed_user"] or budget["sessions"] <= 0:
+                    break
                 self.rotate_session(generation, f"区域不合格：{reason}")
+            self._note_validation_failure(last_reason)
             raise ConnectionError(
                 f"家宽出口区域校验失败（{last_reason}），"
                 "fail-closed：不让 Anthropic 流量走区域外/未确认 IP")
 
-    def decodo_connect(self, target, validate=True):
+    def _note_validation_failure(self, reason):
+        self.validation_failed_at = time.monotonic()
+        self.validation_failure_reason = reason
+
+    def decodo_connect(self, target, validate=True, max_attempts=3,
+                       rotate_on_502=True, budget=None):
         """经 VM 出口 -> Decodo 网关 CONNECT 到 target。
-        validate=True（Anthropic 流量）时先确认当前 session 出口 IP
-        在指定区域或附近；地理查询本身走 validate=False 避免递归。
-        iplock 锁定 IP 下线时 Decodo 返回 502 且不换 IP：
-        自动轮换 session 名重试（新 session 重试前先过区域校验），
-        最多 3 次，仍失败 fail-closed。"""
+        validate=True（Anthropic 流量）时先确认 session 出口区域，
+        并用校验返回的 generation 快照生成认证头（防竞态）。
+        共 max_attempts 次 CONNECT 尝试（不是首次+重试次数）；
+        502 且允许轮换时换 session 并重新校验，校验与连接共用
+        同一会话预算；仍失败 fail-closed，绝不回落机房 IP。
+        validate=False（geo 查询）时 502 抛 SessionDeadError，
+        由调用方决定是否轮换，避免嵌套轮换烧 session。"""
+        if budget is None:
+            budget = {"sessions": MAX_SESSION_TRIES}
         last_error = None
-        for attempt in range(3):
+        for attempt in range(max_attempts):
+            generation = None
             if validate:
-                self.ensure_region_valid()
-            generation = self.generation
-            s, _ = connect_via(self.cfg["egress"], GATEWAY)
-            req = (f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n"
-                   f"Proxy-Authorization: Basic {self.auth_header()}\r\n\r\n")
-            s.sendall(req.encode())
-            head, rest = read_head(s)
+                generation = self.ensure_region_valid(budget)
+            else:
+                with self.session_lock:
+                    generation = self.generation
+            s = None
+            try:
+                s, _ = connect_via(self.cfg["egress"], GATEWAY)
+                # 发送前复核：快照仍是已校验 generation 才发认证头
+                if validate and not self._validated_fresh(generation):
+                    s.close()
+                    continue
+                req = (f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n"
+                       f"Proxy-Authorization: Basic "
+                       f"{self.auth_header(generation)}\r\n\r\n")
+                s.sendall(req.encode())
+                head, rest = read_head(s)
+            except BaseException:
+                if s is not None:
+                    s.close()
+                raise
+            code = parse_status_code(head)
             status = head.split(b"\r\n")[0].decode(errors="replace")
-            if b" 200" in head.split(b"\r\n")[0]:
+            if code == 200:
                 return s, rest
             s.close()
             last_error = ConnectionError("decodo: " + status)
-            if " 502" in status and not self.cfg["fixed_user"] \
-                    and attempt < 2:
-                self.rotate_session(generation, f"Decodo 502：{status}")
-                continue
+            if code == 502:
+                if not validate:
+                    raise SessionDeadError(status)
+                if rotate_on_502 and not self.cfg["fixed_user"] \
+                        and attempt < max_attempts - 1 \
+                        and budget["sessions"] > 0:
+                    self.rotate_session(generation,
+                                        f"Decodo 502：{status}")
+                    continue
             raise last_error
-        raise last_error
+        raise last_error or ConnectionError("decodo CONNECT 失败")
 
     def upstream(self, target):
-        host = target.rsplit(":", 1)[0].strip("[]")
+        host, port, authority = parse_authority(target)
         if is_anthropic(host):
-            return self.decodo_connect(target)
-        return connect_via(self.cfg["egress"], target)
+            return self.decodo_connect(authority)
+        return connect_via(self.cfg["egress"], authority)
 
     def egress_geo(self):
-        """经家宽出口查实际 IP 地理信息；失败返回 None（暂时性，不改状态）。"""
+        """经家宽出口用 HTTPS 查实际 IP 地理信息（受认证数据源）。
+        成功返回规范化 geo dict；暂时失败抛 GeoTransientError；
+        session 已死抛 SessionDeadError。只读：不轮换、不写状态。"""
+        s = None
         try:
-            s, rest = self.decodo_connect("ip-api.com:80", validate=False)
+            s, rest = self.decodo_connect(
+                f"{GEO_HOST}:443", validate=False, max_attempts=1)
+            ctx = ssl.create_default_context()
+            s = ctx.wrap_socket(s, server_hostname=GEO_HOST)
             s.settimeout(15)
-            s.sendall(b"GET /json/?fields=status,query,country,countryCode,"
-                      b"regionName,city,lat,lon,timezone "
-                      b"HTTP/1.1\r\nHost: ip-api.com\r\n"
-                      b"Connection: close\r\n\r\n")
+            s.sendall(f"GET /json/ HTTP/1.1\r\nHost: {GEO_HOST}\r\n"
+                      "Accept: application/json\r\n"
+                      "Connection: close\r\n\r\n".encode())
             data = rest
+            deadline = time.monotonic() + 15
             while len(data) < 65536:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("geo 查询总超时")
+                s.settimeout(remaining)
                 chunk = s.recv(4096)
                 if not chunk:
                     break
                 data += chunk
-            s.close()
-            body = data.partition(b"\r\n\r\n")[2]
-            geo = json.loads(body.decode(errors="replace"))
-            if geo.get("status") == "success" and valid_tz(geo.get("timezone", "")):
+            head, _, body = data.partition(b"\r\n\r\n")
+            code = parse_status_code(head)
+            if code != 200:
+                raise GeoTransientError(f"geo 数据源 HTTP {code}")
+            raw = json.loads(body.decode(errors="replace"))
+            geo = {"status": "success" if not raw.get("error") else "fail",
+                   "query": raw.get("ip"),
+                   "country": raw.get("country_name"),
+                   "countryCode": raw.get("country_code"),
+                   "regionName": raw.get("region"),
+                   "city": raw.get("city"),
+                   "lat": raw.get("latitude"),
+                   "lon": raw.get("longitude"),
+                   "timezone": raw.get("timezone")}
+            if geo["status"] == "success" and geo["query"] \
+                    and valid_tz(geo.get("timezone") or ""):
                 return geo
-            log(f"家宽 IP 地理查询返回异常：{str(geo)[:200]}")
+            raise GeoTransientError(f"geo 返回异常：{str(raw)[:200]}")
+        except (GeoTransientError, SessionDeadError):
+            raise
         except Exception as e:
-            log(f"家宽 IP 地理查询失败（暂时性，保留现状下轮重试）：{e}")
-        return None
+            raise GeoTransientError(str(e))
+        finally:
+            if s is not None:
+                try:
+                    s.close()
+                except Exception:
+                    pass
 
     def tz_guard_once(self, check_geo, reason="周期检测确认"):
         """周期检测确认（每 30 分钟）：复核系统时区 + 出口 IP 区域。
-        IP 变化或漂出指定区域时当场作废当前 session 的区域校验，
-        立即轮换到区域内的 IP 并同步时区，不等下一周期；
-        地理查询失败（暂时性）保留现状，下轮再确认。"""
+        geo 查询前快照 generation，返回后确认未轮换才标 validated；
+        地理暂时失败保留现状、状态 region_ok=None 不冒充通过。"""
         with self.tz_lock:
+            with self.session_lock:
+                generation = self.generation
             extra = {"city": self.cfg["city"],
                      "country": self.cfg["country"],
-                     "session": self.current_session(),
+                     "session": self.session_name(generation),
                      "max_distance_km": self.cfg["max_distance_km"]}
             if check_geo:
-                geo = self.egress_geo()
-                if geo:
-                    ok, why, distance = self.validate_geo(geo)
-                    extra.update(geo_tz=geo.get("timezone"),
-                                 geo_city=geo.get("city"),
-                                 geo_country=geo.get("country"),
-                                 geo_ip=geo.get("query"),
-                                 region_ok=ok, region_reason=why)
-                    if distance is not None:
-                        extra["geo_distance_km"] = round(distance, 1)
-                    if self.last_geo_ip and \
-                            geo.get("query") != self.last_geo_ip:
-                        extra["ip_changed"] = True
-                        log(f"家宽出口 IP 已变化：{self.last_geo_ip} -> "
-                            f"{geo.get('query')}（{geo.get('city')}, "
-                            f"{geo.get('country')}），立即复核区域与时区")
-                    if ok:
-                        self.validated_generation = self.generation
-                        self.last_geo_ip = geo.get("query")
-                    else:
-                        # 漂出指定区域：不迁就实际位置改时区，
-                        # 当场轮换回区域内（ensure 内含校验+时区同步）
-                        log(f"WARNING 出口 IP 区域不合格（{why}），"
-                            "立即轮换回指定区域")
-                        self.validated_generation = None
-                        try:
-                            self.ensure_region_valid()
-                        except ConnectionError as e:
-                            log(f"ERROR {e}；Anthropic 流量将 fail-closed，"
-                                "周期检测继续重试")
-                        return
+                try:
+                    geo = self.egress_geo()
+                except (GeoTransientError, SessionDeadError) as e:
+                    log(f"WARNING 周期 geo 查询失败（{e}），保留现状下轮重试")
+                    extra.update(region_ok=None,
+                                 region_reason=f"geo 查询失败：{e}")
+                    sync_system_tz(self.expected_tz, reason, extra)
+                    return
+                ok, why, distance = self.validate_geo(geo)
+                extra.update(geo_tz=geo.get("timezone"),
+                             geo_city=geo.get("city"),
+                             geo_country=geo.get("country"),
+                             geo_ip=geo.get("query"),
+                             region_ok=ok, region_reason=why)
+                if distance is not None:
+                    extra["geo_distance_km"] = round(distance, 1)
+                if self.last_geo_ip and \
+                        geo.get("query") != self.last_geo_ip:
+                    extra["ip_changed"] = True
+                    log(f"家宽出口 IP 已变化：{self.last_geo_ip} -> "
+                        f"{geo.get('query')}（{geo.get('city')}, "
+                        f"{geo.get('country')}），立即复核区域与时区")
+                if ok:
+                    with self.session_lock:
+                        if self.generation == generation:
+                            self.validated_generation = generation
+                            self.validated_at = time.monotonic()
+                            self.last_geo_ip = geo.get("query")
+                else:
+                    log(f"WARNING 出口 IP 区域不合格（{why}），"
+                        "立即轮换回指定区域")
+                    with self.session_lock:
+                        if self.validated_generation == generation:
+                            self.validated_generation = None
+                            self.validated_at = 0.0
+                    self.validation_failure_reason = None
+                    try:
+                        self.ensure_region_valid()
+                    except ConnectionError as e:
+                        log(f"ERROR {e}；Anthropic 流量将 fail-closed，"
+                            "周期检测继续重试")
+                    return
             sync_system_tz(self.expected_tz, reason, extra)
 
     def tz_guard_loop(self):
@@ -566,51 +934,99 @@ class Forwarder:
             time.sleep(1800)
 
     def handle(self, client):
+        up = None
+        responded = False
         try:
             client.settimeout(30)
-            head, rest = read_head(client)
+            head, rest = read_head(client, total_timeout=30)
             parts = head.split(b"\r\n")[0].decode(errors="replace").split()
             if len(parts) < 2:
-                client.close(); return
+                client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                return
             method, target = parts[0].upper(), parts[1]
             if method == "CONNECT":
+                try:
+                    parse_authority(target)
+                except ValueError:
+                    client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                    return
                 up, urest = self.upstream(target)
-                client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                if urest: client.sendall(urest)
-                if rest: up.sendall(rest)
+                client.sendall(
+                    b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                responded = True
+                if urest:
+                    client.sendall(urest)
+                if rest:
+                    up.sendall(rest)
             else:
                 u = urlsplit(target)
-                up, urest = self.upstream(f"{u.hostname}:{u.port or 80}")
+                if u.scheme not in ("http", "https") or not u.hostname:
+                    # origin-form /path 等不转发，回 400
+                    client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                    return
+                host = normalize_host(u.hostname)
+                port = u.port or (443 if u.scheme == "https" else 80)
+                up, urest = self.upstream(f"{host}:{port}")
                 path = u.path or "/"
-                if u.query: path += "?" + u.query
+                if u.query:
+                    path += "?" + u.query
                 lines = head.split(b"\r\n")
                 lines[0] = f"{method} {path} HTTP/1.1".encode()
+                # 去掉代理相关头，防 Proxy-Authorization 透传泄漏
+                lines = [lines[0]] + [
+                    ln for ln in lines[1:]
+                    if not ln.lower().startswith(
+                        (b"proxy-authorization:", b"proxy-connection:"))]
                 up.sendall(b"\r\n".join(lines) + b"\r\n\r\n" + rest)
-                if urest: client.sendall(urest)
+                responded = True
+                if urest:
+                    client.sendall(urest)
             self.relay(client, up)
         except Exception as e:
-            print(f"handle error: {e}", file=sys.stderr, flush=True)
-            try: client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
-            except Exception: pass
-            try: client.close()
-            except Exception: pass
+            log(f"handle error: {e}")
+            if not responded:
+                try:
+                    client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                except Exception:
+                    pass
+        finally:
+            for s in (client, up):
+                if s is not None:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
 
     @staticmethod
     def relay(a, b):
-        a.settimeout(None); b.settimeout(None)
-        while True:
-            r, _, _ = select.select([a, b], [], [], 300)
-            if not r: break
-            for s in r:
-                try: data = s.recv(65536)
-                except Exception: data = b""
-                if not data:
-                    for x in (a, b):
-                        try: x.close()
-                        except Exception: pass
-                    return
-                try: (b if s is a else a).sendall(data)
-                except Exception: return
+        a.settimeout(None)
+        b.settimeout(None)
+        try:
+            while True:
+                r, _, _ = select.select([a, b], [], [], 300)
+                if not r:
+                    break
+                for s in r:
+                    try:
+                        data = s.recv(65536)
+                    except Exception:
+                        data = b""
+                    peer = b if s is a else a
+                    if not data:
+                        try:
+                            peer.shutdown(socket.SHUT_WR)
+                        except Exception:
+                            pass
+                        return
+                    peer.sendall(data)
+        except Exception:
+            pass
+        finally:
+            for x in (a, b):
+                try:
+                    x.close()
+                except Exception:
+                    pass
 
     def serve(self):
         sync_system_tz(self.expected_tz, "启动校验",
@@ -621,8 +1037,14 @@ class Forwarder:
               f"(residential {self.cfg['country']}/{self.cfg['city']}, "
               f"tz {self.expected_tz})", flush=True)
         while True:
-            client, _ = self.srv.accept()
-            threading.Thread(target=self.handle, args=(client,), daemon=True).start()
+            try:
+                client, _ = self.srv.accept()
+            except OSError as e:
+                log(f"ERROR accept 失败（{e}），短暂退避后继续")
+                time.sleep(0.5)
+                continue
+            threading.Thread(target=self.handle, args=(client,),
+                             daemon=True).start()
 
 def cli_check(with_geo):
     cfg = load_config()
@@ -631,11 +1053,15 @@ def cli_check(with_geo):
               "max_distance_km": cfg["max_distance_km"]}
     result["ok"] = result["system_tz"] == cfg["tz"]
     if with_geo:
-        # 不绑端口，只借 Forwarder 的出口查询逻辑（含 502 session 轮换）
+        # 只读诊断：不绑端口、不轮换 session、不写任何状态文件
         fwd = object.__new__(Forwarder)
         fwd.init_state(cfg)
-        geo = fwd.egress_geo()
         result["session"] = fwd.current_session()
+        try:
+            geo = fwd.egress_geo()
+        except (GeoTransientError, SessionDeadError) as e:
+            geo = None
+            result["geo_error"] = str(e)
         result["geo"] = geo
         if geo:
             region_ok, why, distance = fwd.validate_geo(geo)
@@ -643,11 +1069,13 @@ def cli_check(with_geo):
             result["region_reason"] = why
             result["geo_distance_km"] = \
                 round(distance, 1) if distance is not None else None
-            result["geo_ok"] = geo["timezone"] == cfg["tz"]
+            result["geo_ok"] = canonical_tz(geo["timezone"]) == \
+                canonical_tz(cfg["tz"])
             result["ok"] = result["ok"] and result["geo_ok"] and region_ok
         else:
             result["geo_ok"] = None
             result["region_ok"] = None
+            result["ok"] = False  # 未确认不得 exit 0
     print(json.dumps(result, ensure_ascii=False, indent=1))
     return 0 if result["ok"] else 1
 
