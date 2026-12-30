@@ -14,11 +14,16 @@ the datacenter IP.
   immediately; a 30-minute script-only guard (zero model tokens) keeps
   confirming it.
 - **Rotated IPs must stay in the configured region.** Every new
-  session is geo-checked through its own exit before it may carry
-  Anthropic traffic: country must match, distance from the configured
-  city anchor must be within `DECODO_MAX_DISTANCE_KM` (default 150 km),
-  and the IP timezone must match. Failures rotate to the next session
-  (max 5 tries), then fail closed.
+  session is geo-checked through its own exit (HTTPS geo source)
+  before it may carry Anthropic traffic: country must match, distance
+  from the configured city anchor must be within
+  `DECODO_MAX_DISTANCE_KM` (default 150 km), and the IP timezone must
+  match. Ineligible IPs rotate to the next session under one shared
+  budget (max 5 sessions per operation, including 502 rotations);
+  transient geo failures fail closed *without* rotating, so a rate
+  limit cannot burn good sessions. Validation results expire after
+  600 s and are bound to the exact session generation that was
+  checked. Timezone-sync failure also fails closed.
 - **`session_iplock` self-healing.** A locked IP that goes offline makes
   Decodo return 502 for the whole session duration instead of rotating.
   The forwarder rotates the session name automatically and retries.
@@ -71,3 +76,25 @@ python3 -m unittest discover -s tests -v
 ## License
 
 MIT
+
+## Security notes / config contract
+
+- `decodo.env` must be a regular file, mode `0600`, owned by the
+  running user; anything else is refused at startup. Missing file or
+  missing `DECODO_USER`/`DECODO_PASS` exits cleanly without a traceback.
+- Inline comments (`KEY=value  # note`) are stripped for non-credential
+  keys only; credential values are never truncated.
+- City names are normalized (`San Francisco`, `san-francisco`,
+  `sanfrancisco` all become `san_francisco`); session names must be
+  alphanumeric. A `DECODO_USER` that already contains targeting must
+  match the configured country/city exactly or startup is refused;
+  fixed targeting cannot rotate, so a dead locked IP stays 502 until
+  the session duration expires.
+- `--check-tz --geo` is read-only: it never rotates sessions or writes
+  state, and exits 1 when geo cannot be confirmed.
+- Residual risks, stated plainly: the Decodo gateway CONNECT uses
+  Basic auth over the local egress proxy (keep that egress trusted and
+  local), and timezone sync modifies global system state
+  (`/etc/localtime`), affecting other apps on the host. Deploy only
+  where you are authorized to do both, with a real region and within
+  the services' terms.
