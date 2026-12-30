@@ -1,0 +1,5 @@
+decodo.env
+tz-sync-status.json
+decodo-session.json
+__pycache__/
+*.bak*
