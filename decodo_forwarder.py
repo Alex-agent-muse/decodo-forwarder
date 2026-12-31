@@ -4,19 +4,18 @@ everything else -> egress proxy. Credential file: decodo.env next to this
 script (0600) with DECODO_USER / DECODO_PASS (base user, no targeting).
 Listen 127.0.0.1:18080. Fail-closed for Anthropic hosts (no silent fallback).
 
-规则（用户 2026-12-30）：VM 系统时区必须跟随 Claude 出口家宽 IP 的位置时区。
+规则（用户 2026-12-30）：本进程时区（TZ 环境变量）必须跟随 Claude 出口家宽 IP 的位置时区。
 指定城市是通配配置，不是写死的巴黎：只改 DECODO_CITY（如 paris ->
 san_francisco），国家、时区、区域校验锚点、session 名全部自动跟随
 新城市（us / America/Los_Angeles / 旧金山锚点），轮换 IP 的区域
-检测随之变成新城市附近；系统时区随之切换，不允许只换 IP 不换时区。
+检测随之变成新城市附近；进程时区随之切换，不允许只换 IP 不换时区；绝不修改全局系统时区。
 显式给了与已知城市不一致的 DECODO_COUNTRY / DECODO_TZ 时拒绝启动。
 本脚本实现校验与自动同步（纯脚本自动化，零 token）：
   - 换 IP 马上换时区，不等周期：session 轮换成功后立即经新出口查
-    实际 IP 地理时区并同步系统时区（用户 2026-12-30 补充）。
+    实际 IP 地理时区并同步进程时区（用户 2026-12-30 补充）。
   - 启动时立即查一次实际 IP 并同步；每 30 分钟只做检测确认
-    （经家宽出口查 geo + 系统时区复核），发现不一致当场二次确认、
-    立即切换，不等下一个周期。VM 重启把 /etc/localtime 重置回
-    Etc/UTC 时靠启动/周期校验拉回。
+    （经家宽出口查 geo + 进程时区复核），发现不一致当场二次确认、
+    立即切换，不等下一个周期。进程重启时靠启动/周期校验重新设置本进程 TZ。
   - 每次校验结果写脚本目录下 tz-sync-status.json（可见记录）。
   - 手工校验：--check-tz [--geo]（一致 exit 0，不一致 exit 1）；
     手工同步：--sync-tz。
@@ -25,7 +24,11 @@ san_francisco），国家、时区、区域校验锚点、session 名全部自�
   DECODO_COUNTRY / DECODO_TZ   # 可选，缺省按城市派生；与已知城市
                                # 不一致时拒绝启动
   DECODO_SESSION               # 可选，缺省按城市派生 bridge<city>1
-  EGRESS_PROXY=host:port       # 可选，非 Anthropic 流量的出口代理
+  EGRESS_PROXY=host:port       # 可选出口代理；非回环地址必须写
+                               # https://host:port（TLS 到出口代理），
+                               # 明文出口只允许回环
+  DECODO_GATEWAY=host:port     # 可选，网关必须支持 TLS；Basic 认证
+                               # 只在 TLS 隧道内发送，无明文回落
 城市不在内置表内时须同时给 DECODO_COUNTRY / DECODO_TZ /
 DECODO_LAT / DECODO_LON，否则拒绝启动（不猜）。
 
@@ -53,16 +56,21 @@ CONNECT 直接 502 "session has ended"，整个 sessionduration 内都如此。
 轮换 session 名（generation+1，持久化到 decodo-session.json）并重试，
 共 3 次 CONNECT 尝试（不是首次+3 次重试）；仍失败 fail-closed，
 绝不回落到机房 IP。geo 数据源走 HTTPS（ipapi.co）。
-已知残余风险：Decodo 网关 CONNECT 的 Basic 认证经本地 egress
-明文发送（网关不支持 TLS 时无法避免，egress 应为可信本地代理）；
-改系统时区是全局操作，影响同宿主其他应用，部署前须确认授权。
+安全边界：Decodo 网关 CONNECT 的 Basic 认证只在到网关的 TLS
+连接内发送；网关不支持 TLS / 证书校验失败即 fail-closed，绝不
+明文发送 Basic。非回环 egress 必须用 https://（TLS 到出口代理）。
+时区只设置本进程 TZ 环境变量并 tzset()，不修改 /etc/localtime
+或任何全局系统状态，不影响同宿主其他应用。
 """
-import os, socket, base64, threading, select, sys, json, time, subprocess, math
+import os, socket, base64, threading, select, sys, json, time, math
+import ipaddress
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import re, ssl, stat, tempfile
 from urllib.parse import urlsplit
 
 DEFAULT_EGRESS = ("127.0.0.1", 3128)  # decodo.env 的 EGRESS_PROXY 可覆盖
-GATEWAY = "gate.decodo.com:7000"
+DEFAULT_GATEWAY = ("gate.decodo.com", 7000)  # 必须支持 TLS，无明文回落
 ANTHROPIC_SUFFIXES = (".anthropic.com", ".claude.ai", ".claude.com")
 ANTHROPIC_HOSTS = {"anthropic.com", "claude.ai", "claude.com", "api.anthropic.com"}
 # 配置/状态文件默认在脚本所在目录（systemd 下 HOME 可能不是用户目录，
@@ -143,22 +151,29 @@ def log(msg):
 
 def load_env():
     env = {}
+    # 先 open 后 fstat 同一 fd，消除 stat/read 之间的 TOCTOU 换文件竞态；
+    # O_NOFOLLOW 拒绝符号链接凭据文件。
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        st = os.stat(ENV_PATH)
+        fd = os.open(ENV_PATH, flags)
     except OSError:
         raise SystemExit(
-            f"凭据文件不存在：{ENV_PATH}（须含 DECODO_USER/DECODO_PASS，"
-            "权限 0600），拒绝启动。")
+            f"凭据文件不存在或为符号链接：{ENV_PATH}（须含 "
+            "DECODO_USER/DECODO_PASS，权限 0600），拒绝启动。")
+    st = os.fstat(fd)
     if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
         raise SystemExit(f"凭据路径不是普通文件：{ENV_PATH}，拒绝启动。")
     if stat.S_IMODE(st.st_mode) & 0o077:
+        os.close(fd)
         raise SystemExit(
             f"凭据文件权限过宽：{ENV_PATH} 是 "
             f"{oct(stat.S_IMODE(st.st_mode))}，须 chmod 600 后再启动。")
     if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+        os.close(fd)
         raise SystemExit(
             f"凭据文件属主与运行用户不一致：{ENV_PATH}，拒绝启动。")
-    with open(ENV_PATH) as f:
+    with os.fdopen(fd) as f:
         for line in f:
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
@@ -211,6 +226,15 @@ def atomic_write_json(path, obj):
         raise
 
 
+def is_loopback_host(host):
+    host = (host or "").strip().lower().rstrip(".")
+    if host in ("localhost",):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
 def load_config():
     env = load_env()
     # 城市是通配：只改 DECODO_CITY，国家/时区/锚点/session 全跟随。
@@ -237,7 +261,7 @@ def load_config():
     if not tz:
         raise SystemExit(
             f"DECODO_CITY={city} 不在 CITY_TZ 表内且未设 DECODO_TZ，"
-            "拒绝启动：系统时区必须跟随家宽 IP 时区，不猜。")
+            "拒绝启动：进程时区必须跟随家宽 IP 时区，不猜。")
     if city in CITY_TZ and tz != CITY_TZ[city]:
         raise SystemExit(
             f"DECODO_TZ={tz} 与 DECODO_CITY={city} 的时区 "
@@ -245,9 +269,34 @@ def load_config():
             "自动跟随，显式配置不能自相矛盾。")
     if not valid_tz(tz):
         raise SystemExit(f"DECODO_TZ={tz} 不是有效的 IANA 时区，拒绝启动。")
+    # 明文 Basic 已禁用：任何试图关闭网关 TLS 的配置一律拒绝启动。
+    for key in ("DECODO_GATEWAY_TLS", "DECODO_ALLOW_PLAINTEXT_BASIC",
+                "DECODO_ALLOW_PLAINTEXT"):
+        val = env.get(key, "").strip().lower()
+        truthy = val in ("1", "true", "yes", "on", "required")
+        # GATEWAY_TLS=off 拒绝；ALLOW_PLAINTEXT*=1 同样拒绝
+        bad = (key == "DECODO_GATEWAY_TLS" and val and not truthy) or \
+            (key != "DECODO_GATEWAY_TLS" and truthy)
+        if bad:
+            raise SystemExit(
+                f"{key}={val} 试图允许明文认证，拒绝启动：Basic 只在 "
+                "TLS 内发送，无明文回落。")
     egress = DEFAULT_EGRESS
+    egress_tls = False
     egress_s = env.get("EGRESS_PROXY", "").strip()
     if egress_s:
+        scheme, sep, rest = egress_s.partition("://")
+        if sep:
+            if scheme.lower() not in ("https",):
+                raise SystemExit(
+                    f"EGRESS_PROXY scheme {scheme!r} 不允许，拒绝启动："
+                    "非回环出口必须 https://（TLS），明文只允许回环 "
+                    "host:port。")
+            egress_tls = True
+            egress_s = rest
+        if "@" in egress_s or "/" in egress_s:
+            raise SystemExit(
+                "EGRESS_PROXY 不得含凭据或路径，拒绝启动。")
         try:
             if egress_s.startswith("["):
                 host, _, rest = egress_s[1:].partition("]")
@@ -262,7 +311,40 @@ def load_config():
         except ValueError:
             raise SystemExit(
                 f"EGRESS_PROXY={egress_s} 不是 host:port"
-                "（IPv6 用 [::1]:3128），拒绝启动。")
+                "（IPv6 用 [::1]:3128，非回环加 https:// 前缀），拒绝启动。")
+        if not egress_tls and not is_loopback_host(egress[0]):
+            raise SystemExit(
+                f"EGRESS_PROXY={egress[0]}:{egress[1]} 是非回环明文出口，"
+                "拒绝启动：请写 https://host:port（TLS 到出口代理），"
+                "明文出口只允许回环地址。")
+    gateway = DEFAULT_GATEWAY
+    gateway_s = env.get("DECODO_GATEWAY", "").strip()
+    if gateway_s:
+        if "://" in gateway_s or "@" in gateway_s or "/" in gateway_s:
+            raise SystemExit(
+                "DECODO_GATEWAY 须为 host:port（TLS 强制开启），拒绝启动。")
+        try:
+            if gateway_s.startswith("["):
+                host, _, rest = gateway_s[1:].partition("]")
+                if not rest.startswith(":"):
+                    raise ValueError
+                gateway = (host, int(rest[1:]))
+            else:
+                host, _, port_s = gateway_s.rpartition(":")
+                gateway = (host, int(port_s))
+            if not gateway[0] or not (0 < gateway[1] < 65536):
+                raise ValueError
+        except ValueError:
+            raise SystemExit(
+                f"DECODO_GATEWAY={gateway_s} 不是 host:port，拒绝启动。")
+    gateway_tls_servername = env.get(
+        "DECODO_GATEWAY_TLS_SERVERNAME", "").strip() or gateway[0]
+    if is_loopback_host(gateway_tls_servername) and \
+            not env.get("DECODO_GATEWAY_TLS_SERVERNAME", "").strip():
+        # 回环网关也必须 TLS 且证书名可校验，不猜
+        raise SystemExit(
+            "DECODO_GATEWAY 为回环地址时必须显式给 "
+            "DECODO_GATEWAY_TLS_SERVERNAME 以校验 TLS 证书，拒绝启动。")
     session = env.get("DECODO_SESSION", "").strip() or \
         f"bridge{city.replace('_', '')}1"
     if not re.fullmatch(r"[A-Za-z0-9]+", session):
@@ -335,7 +417,9 @@ def load_config():
     return {"user_prefix": user, "fixed_user": fixed_user, "pw": pw,
             "country": country, "city": city, "tz": tz, "session": session,
             "anchor": anchor, "max_distance_km": max_distance_km,
-            "egress": egress}
+            "egress": egress, "egress_tls": egress_tls,
+            "gateway": gateway,
+            "gateway_tls_servername": gateway_tls_servername}
 
 def load_session_generation(base_session):
     """读持久化的 session generation；文件缺失/损坏/基名不符时从 1 开始
@@ -349,6 +433,9 @@ def load_session_generation(base_session):
         # 损坏与不存在必须区分：无声回 generation 1 会复用死 session
         log(f"ERROR session 状态文件损坏（{e}），回退 generation 1；"
             "若该 session 已死，502 自愈会再轮换。")
+        return 1
+    if not isinstance(state, dict):
+        log("ERROR session 状态文件不是 JSON 对象，回退 generation 1。")
         return 1
     if state.get("base_session") == base_session:
         try:
@@ -388,7 +475,7 @@ def canonical_tz(tz):
     return TZ_ALIASES.get(tz or "", tz or "")
 
 def system_tz():
-    """当前系统时区名；读不到返回 ''。"""
+    """当前系统时区名（只读信息，绝不修改）；读不到返回 ''。"""
     try:
         target = os.readlink("/etc/localtime")
         marker = "zoneinfo/"
@@ -402,88 +489,81 @@ def system_tz():
     except OSError:
         return ""
 
-def set_system_tz(tz):
-    """设置系统时区，成功返回 True。先 timedatectl，失败再改 symlink。"""
-    try:
-        r = subprocess.run(["timedatectl", "set-timezone", tz],
-                           capture_output=True, text=True, timeout=15)
-        if r.returncode == 0 and system_tz() == tz:
-            return True
-        log(f"timedatectl set-timezone {tz} rc={r.returncode} "
-            f"{r.stderr.strip()[:200]}，改走 symlink")
-    except Exception as e:
-        log(f"timedatectl 不可用（{e}），改走 symlink")
+def process_tz():
+    """本进程当前 TZ（规范化别名）；未设置返回 ''。"""
+    return canonical_tz(os.environ.get("TZ", "").strip().lstrip(":"))
+
+def apply_process_tz(tz):
+    """只设置本进程时区：TZ 环境变量 + tzset()，不触碰任何全局
+    系统状态。校验本地 UTC 偏移与目标 IANA 时区当前偏移一致。"""
     if not valid_tz(tz):
-        log(f"ERROR 拒绝把非法时区 {tz!r} 写入系统。")
+        log(f"ERROR 拒绝把非法时区 {tz!r} 设为进程时区。")
         return False
-    tmp = f"/etc/.localtime.tmp-{os.getpid()}-{threading.get_ident()}"
-    try:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        os.symlink(os.path.join("/usr/share/zoneinfo", tz), tmp)
-        os.replace(tmp, "/etc/localtime")
-    except OSError as e:
-        log(f"ERROR 设置系统时区失败：{e}")
-        return False
-    try:
-        fd, ttmp = tempfile.mkstemp(dir="/etc", prefix=".timezone.tmp-")
-        with os.fdopen(fd, "w") as f:
-            f.write(tz + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(ttmp, "/etc/timezone")
-    except OSError as e:
-        # symlink 已改但 /etc/timezone 没写上：部分状态，如实报失败
-        log(f"ERROR /etc/localtime 已切到 {tz} 但写 /etc/timezone "
-            f"失败（部分状态）：{e}")
-        return False
+    os.environ["TZ"] = tz
     if hasattr(time, "tzset"):
         time.tzset()
-    return system_tz() == tz
+    try:
+        local_off = datetime.now().astimezone().utcoffset()
+        want_off = datetime.now(ZoneInfo(tz)).utcoffset()
+    except Exception as e:
+        log(f"ERROR 进程时区校验失败：{e}")
+        return False
+    return process_tz() == canonical_tz(tz) and local_off == want_off
 
 _status_lock = threading.Lock()
 
 
+# 易过期证据字段：新状态未显式提供时不得沿用旧值冒充当前证据
+VOLATILE_STATUS_KEYS = {
+    "ok", "tz_ok", "region_ok", "region_reason", "region_checked_at",
+    "geo_tz", "geo_city", "geo_country", "geo_ip", "geo_distance_km",
+    "ip_changed", "checked_at", "session", "generation",
+}
+
 def write_status(status):
-    """合并写：保留既有字段（如 region_*），不整文件覆盖抹掉证据。"""
+    """合并写非易过期字段；区域/geo 证据只保留本次显式提供的值，
+    陈旧证据不沿用（region_ok 缺省即未确认，绝不默认 True）。"""
     with _status_lock:
         merged = {}
         try:
             with open(STATUS_PATH) as f:
                 old = json.load(f)
             if isinstance(old, dict):
-                merged = old
+                merged = {k: v for k, v in old.items()
+                          if k not in VOLATILE_STATUS_KEYS}
         except (OSError, ValueError):
             pass
         merged.update(status)
         merged["checked_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        if "region_ok" in status:
+            merged["region_checked_at"] = merged["checked_at"]
         try:
             atomic_write_json(STATUS_PATH, merged)
         except OSError as e:
             log(f"ERROR 写状态文件失败：{e}")
 
-def sync_system_tz(expected_tz, reason, extra=None):
-    """确保系统时区 == expected_tz；幂等。返回是否一致。"""
-    before = system_tz()
-    ok = before == expected_tz
+def sync_process_tz(expected_tz, reason, extra=None):
+    """确保本进程时区 == expected_tz（只改本进程，不改系统）；幂等。
+    返回进程时区是否一致。整体 ok 要求 region_ok 显式为 True，
+    未确认（None/缺失）一律 ok=False。"""
+    before = process_tz()
+    ok = before == canonical_tz(expected_tz)
     if not ok:
-        log(f"系统时区 {before or '(未知)'} != 家宽时区 {expected_tz}"
-            f"（{reason}），自动修正")
-        ok = set_system_tz(expected_tz)
-    after = system_tz()
-    ok = ok and after == expected_tz
+        log(f"进程时区 {before or '(未设置)'} != 家宽时区 {expected_tz}"
+            f"（{reason}），自动修正（仅本进程）")
+        ok = apply_process_tz(expected_tz)
+    after = process_tz()
+    ok = ok and after == canonical_tz(expected_tz)
     if ok:
-        log(f"系统时区 {after} 与家宽时区一致（{reason}）")
+        log(f"进程时区 {after} 与家宽时区一致（{reason}）")
     else:
-        log(f"ERROR 系统时区仍为 {after or '(未知)'}，应为 {expected_tz}"
-            f"（{reason}）；需人工处理，见 {STATUS_PATH}")
+        log(f"ERROR 进程时区仍为 {after or '(未设置)'}，应为 {expected_tz}"
+            f"（{reason}）；见 {STATUS_PATH}")
     extra = extra or {}
-    # ok 不能只代表时区：区域未确认/不合格时整体 ok 必须为 False
-    overall_ok = ok and extra.get("region_ok", True) is True
-    write_status(dict(expected_tz=expected_tz, system_tz=after,
-                      tz_ok=ok, ok=overall_ok, reason=reason, **extra))
+    overall_ok = ok and extra.get("region_ok") is True
+    write_status(dict(expected_tz=expected_tz, process_tz=after,
+                      system_tz=system_tz(), tz_ok=ok, ok=overall_ok,
+                      reason=reason, **extra))
     return ok
 
 def read_head(s, total_timeout=20):
@@ -545,12 +625,24 @@ def parse_authority(target):
     return normalize_host(host), port, authority
 
 
-def connect_via(proxy, target, auth=None, timeout=20):
+def tls_wrap(sock, servername, timeout=20):
+    """把已连接 socket 包成校验过的 TLS（证书+主机名必验）。
+    失败抛异常，调用方必须 fail-closed，绝不回落明文。"""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    sock.settimeout(timeout)
+    return ctx.wrap_socket(sock, server_hostname=servername)
+
+def connect_via(proxy, target, timeout=20, proxy_tls_servername=None):
+    """经出口代理 CONNECT 到 target。proxy_tls_servername 非空时先
+    TLS 到出口代理再发 CONNECT。本函数不发送任何认证头——Basic
+    只允许在到网关的 TLS 内发送（见 decodo_connect）。"""
     s = socket.create_connection(proxy, timeout=timeout)
     try:
+        if proxy_tls_servername:
+            s = tls_wrap(s, proxy_tls_servername, timeout=timeout)
         req = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n"
-        if auth:
-            req += f"Proxy-Authorization: Basic {auth}\r\n"
         s.sendall((req + "\r\n").encode())
         head, rest = read_head(s, total_timeout=timeout)
         if parse_status_code(head) != 200:
@@ -564,6 +656,170 @@ def connect_via(proxy, target, auth=None, timeout=20):
 def is_anthropic(host):
     host = normalize_host(host)
     return host in ANTHROPIC_HOSTS or host.endswith(ANTHROPIC_SUFFIXES)
+
+HOP_BY_HOP_HEADERS = {
+    "connection", "proxy-connection", "proxy-authorization",
+    "proxy-authenticate", "keep-alive", "te", "trailer", "trailers",
+    "transfer-encoding", "upgrade",
+}
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+
+
+class BufferedReader:
+    """带初始缓冲的 socket 读器：pipelined 数据不丢失、逐请求解析。"""
+
+    def __init__(self, sock, initial=b""):
+        self.sock = sock
+        self.buf = bytearray(initial)
+
+    def _fill(self):
+        chunk = self.sock.recv(65536)
+        if not chunk:
+            raise EOFError("连接已关闭")
+        self.buf += chunk
+
+    def read_until(self, sep, limit=65536):
+        while True:
+            idx = self.buf.find(sep)
+            if idx >= 0:
+                out = bytes(self.buf[:idx])
+                del self.buf[:idx + len(sep)]
+                return out
+            if len(self.buf) > limit:
+                raise ValueError("头过大")
+            self._fill()
+
+    def read_exact(self, n):
+        while len(self.buf) < n:
+            self._fill()
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
+
+    def read_some(self, n):
+        if self.buf:
+            out = bytes(self.buf[:n])
+            del self.buf[:n]
+            return out
+        return self.sock.recv(n)
+
+    def read_line(self, limit=8192):
+        return self.read_until(b"\r\n", limit=limit)
+
+
+def parse_headers(head):
+    """解析头块（不含起始行分隔后的空行）。拒绝折行、无冒号行、
+    冒号前空格（请求走私面）。返回 [(name_lower, raw_line, value)]。"""
+    lines = head.split(b"\r\n")
+    headers = []
+    for ln in lines[1:]:
+        if not ln:
+            continue
+        if ln[:1] in (b" ", b"\t"):
+            raise ValueError("折行头不接受")
+        name, sep, value = ln.partition(b":")
+        if not sep:
+            raise ValueError("头行缺冒号")
+        name_s = name.decode("latin-1")
+        if not _HEADER_NAME_RE.match(name_s):
+            raise ValueError(f"非法头名：{name_s!r}")
+        headers.append((name_s.lower(), ln,
+                        value.decode("latin-1").strip()))
+    return headers
+
+
+def header_framing(headers):
+    """校验并返回 (content_length|None, chunked)。CL 与 TE 并存、
+    多个不一致 CL、非 chunked TE 一律拒绝（防走私）。"""
+    cls = [v for n, _, v in headers if n == "content-length"]
+    tes = [v for n, _, v in headers if n == "transfer-encoding"]
+    if cls and tes:
+        raise ValueError("Content-Length 与 Transfer-Encoding 并存")
+    if tes:
+        tokens = [t.strip().lower() for v in tes
+                  for t in v.split(",") if t.strip()]
+        if tokens != ["chunked"]:
+            raise ValueError(f"不支持的 Transfer-Encoding：{tes}")
+        return None, True
+    if cls:
+        values = set()
+        for v in cls:
+            for part in v.split(","):
+                part = part.strip()
+                if not part.isdigit():
+                    raise ValueError(f"非法 Content-Length：{v!r}")
+                values.add(int(part))
+        if len(values) != 1:
+            raise ValueError("多个不一致的 Content-Length")
+        return values.pop(), False
+    return None, False
+
+
+def sanitize_headers(headers):
+    """剥离代理头与逐跳头（含 Connection 头点名的头），返回保留的
+    原始行列表。每一请求/响应都走这里，keep-alive 后续请求同样。"""
+    drop = set(HOP_BY_HOP_HEADERS)
+    for name, _, value in headers:
+        if name in ("connection", "proxy-connection"):
+            drop.update(t.strip().lower() for t in value.split(",")
+                        if t.strip())
+    return [ln for name, ln, _ in headers
+            if name not in drop and name not in ("host", "content-length",
+                                                 "expect")]
+
+
+def forward_body(reader, writer, content_length, chunked,
+                 until_eof=False):
+    """按 framing 转发 body。返回 True 表示连接可复用（keep-alive），
+    False 表示 body 以 EOF 定界、连接不可复用。"""
+    if chunked:
+        while True:
+            size_line = reader.read_line()
+            size_s = size_line.split(b";", 1)[0].strip()
+            try:
+                size = int(size_s, 16)
+            except ValueError:
+                raise ValueError(f"非法 chunk 大小：{size_line!r}")
+            if size < 0:
+                raise ValueError("chunk 大小为负")
+            writer.sendall(size_line + b"\r\n")
+            if size == 0:
+                # trailers 同样剥离代理/逐跳头
+                trailers = []
+                while True:
+                    ln = reader.read_line()
+                    if not ln:
+                        break
+                    trailers.append(ln)
+                if trailers:
+                    parsed = parse_headers(b"X\r\n" + b"\r\n".join(trailers))
+                    for ln in sanitize_headers(parsed):
+                        writer.sendall(ln + b"\r\n")
+                writer.sendall(b"\r\n")
+                return True
+            remaining = size + 2  # 数据 + CRLF
+            while remaining > 0:
+                data = reader.read_exact(min(remaining, 65536))
+                writer.sendall(data)
+                remaining -= len(data)
+    if content_length is not None:
+        remaining = content_length
+        while remaining > 0:
+            data = reader.read_exact(min(remaining, 65536))
+            writer.sendall(data)
+            remaining -= len(data)
+        return True
+    if until_eof:
+        while True:
+            try:
+                data = reader.read_some(65536)
+            except (EOFError, OSError):
+                return False
+            if not data:
+                return False
+            writer.sendall(data)
+    return True
+
 
 class Forwarder:
     def init_state(self, cfg):
@@ -703,10 +959,14 @@ class Forwarder:
                         break
                     self.rotate_session(generation, last_reason)
                     continue
+                with self.session_lock:
+                    if self.generation != generation:
+                        continue  # geo 期间已轮换，旧证据作废，校验新 session
                 ok, reason, distance = self.validate_geo(geo)
                 extra = {"city": self.cfg["city"],
                          "country": self.cfg["country"],
                          "session": self.session_name(generation),
+                         "generation": generation,
                          "region_ok": ok,
                          "region_reason": reason,
                          "max_distance_km": self.cfg["max_distance_km"]}
@@ -719,13 +979,13 @@ class Forwarder:
                     extra["geo_distance_km"] = round(distance, 1)
                 if ok:
                     # 时区同步是硬要求：失败不放行、不置 validated
-                    if not sync_system_tz(
+                    if not sync_process_tz(
                             self.expected_tz, "区域校验/换IP即时同步",
                             extra):
-                        last_reason = "系统时区同步失败"
+                        last_reason = "进程时区同步失败"
                         self._note_validation_failure(last_reason)
                         raise ConnectionError(
-                            "系统时区与家宽出口时区不一致且同步失败，"
+                            "进程时区与家宽出口时区不一致且同步失败，"
                             "fail-closed：不放行 Anthropic 流量")
                     with self.session_lock:
                         still_current = self.generation == generation
@@ -740,7 +1000,7 @@ class Forwarder:
                     return generation
                 last_reason = reason
                 log(f"WARNING 区域校验不合格，丢弃该 IP：{reason}")
-                sync_system_tz(self.expected_tz, "区域校验不合格", extra)
+                sync_process_tz(self.expected_tz, "区域校验不合格", extra)
                 if self.cfg["fixed_user"] or budget["sessions"] <= 0:
                     break
                 self.rotate_session(generation, f"区域不合格：{reason}")
@@ -775,7 +1035,17 @@ class Forwarder:
                     generation = self.generation
             s = None
             try:
-                s, _ = connect_via(self.cfg["egress"], GATEWAY)
+                gateway = self.cfg.get("gateway", DEFAULT_GATEWAY)
+                s, _ = connect_via(
+                    self.cfg["egress"],
+                    f"{gateway[0]}:{gateway[1]}",
+                    proxy_tls_servername=self.cfg["egress"][0]
+                    if self.cfg.get("egress_tls") else None)
+                # Basic 只在到网关的 TLS 内发送：先 TLS 握手+证书校验，
+                # 失败即 fail-closed，认证头一个字节都不发明文。
+                s = tls_wrap(
+                    s, self.cfg.get("gateway_tls_servername")
+                    or gateway[0])
                 # 发送前复核：快照仍是已校验 generation 才发认证头
                 if validate and not self._validated_fresh(generation):
                     s.close()
@@ -811,7 +1081,10 @@ class Forwarder:
         host, port, authority = parse_authority(target)
         if is_anthropic(host):
             return self.decodo_connect(authority)
-        return connect_via(self.cfg["egress"], authority)
+        return connect_via(
+            self.cfg["egress"], authority,
+            proxy_tls_servername=self.cfg["egress"][0]
+            if self.cfg.get("egress_tls") else None)
 
     def egress_geo(self):
         """经家宽出口用 HTTPS 查实际 IP 地理信息（受认证数据源）。
@@ -843,6 +1116,9 @@ class Forwarder:
             if code != 200:
                 raise GeoTransientError(f"geo 数据源 HTTP {code}")
             raw = json.loads(body.decode(errors="replace"))
+            if not isinstance(raw, dict):
+                raise GeoTransientError(
+                    f"geo 返回非 JSON 对象：{str(raw)[:200]}")
             geo = {"status": "success" if not raw.get("error") else "fail",
                    "query": raw.get("ip"),
                    "country": raw.get("country_name"),
@@ -868,8 +1144,11 @@ class Forwarder:
                     pass
 
     def tz_guard_once(self, check_geo, reason="周期检测确认"):
-        """周期检测确认（每 30 分钟）：复核系统时区 + 出口 IP 区域。
-        geo 查询前快照 generation，返回后确认未轮换才标 validated；
+        """周期检测确认（每 30 分钟）：复核进程时区 + 出口 IP 区域。
+        顺序硬要求：先同步进程时区且成功、且 generation 未轮换，
+        才标 validated；时区同步失败清 validated 且不刷新。
+        geo 查询前快照 generation，返回后已轮换则证据作废
+        （region_ok=None），不拿旧 session 证据冒充新 session。
         地理暂时失败保留现状、状态 region_ok=None 不冒充通过。"""
         with self.tz_lock:
             with self.session_lock:
@@ -877,6 +1156,7 @@ class Forwarder:
             extra = {"city": self.cfg["city"],
                      "country": self.cfg["country"],
                      "session": self.session_name(generation),
+                     "generation": generation,
                      "max_distance_km": self.cfg["max_distance_km"]}
             if check_geo:
                 try:
@@ -885,7 +1165,17 @@ class Forwarder:
                     log(f"WARNING 周期 geo 查询失败（{e}），保留现状下轮重试")
                     extra.update(region_ok=None,
                                  region_reason=f"geo 查询失败：{e}")
-                    sync_system_tz(self.expected_tz, reason, extra)
+                    sync_process_tz(self.expected_tz, reason, extra)
+                    return
+                with self.session_lock:
+                    rotated = self.generation != generation
+                if rotated:
+                    log("WARNING geo 查询期间 session 已轮换，"
+                        "旧证据作废，下轮重新校验")
+                    extra.update(
+                        region_ok=None,
+                        region_reason="geo 查询期间 session 已轮换，证据作废")
+                    sync_process_tz(self.expected_tz, reason, extra)
                     return
                 ok, why, distance = self.validate_geo(geo)
                 extra.update(geo_tz=geo.get("timezone"),
@@ -902,26 +1192,37 @@ class Forwarder:
                         f"{geo.get('query')}（{geo.get('city')}, "
                         f"{geo.get('country')}），立即复核区域与时区")
                 if ok:
+                    # 先同步时区，成功后才刷新 validated；失败清标记
+                    if not sync_process_tz(self.expected_tz, reason, extra):
+                        with self.session_lock:
+                            if self.validated_generation == generation:
+                                self.validated_generation = None
+                                self.validated_at = 0.0
+                        self._note_validation_failure("进程时区同步失败")
+                        log("ERROR 周期时区同步失败，已清 validated，"
+                            "Anthropic 流量 fail-closed")
+                        return
                     with self.session_lock:
                         if self.generation == generation:
                             self.validated_generation = generation
                             self.validated_at = time.monotonic()
                             self.last_geo_ip = geo.get("query")
-                else:
-                    log(f"WARNING 出口 IP 区域不合格（{why}），"
-                        "立即轮换回指定区域")
-                    with self.session_lock:
-                        if self.validated_generation == generation:
-                            self.validated_generation = None
-                            self.validated_at = 0.0
-                    self.validation_failure_reason = None
-                    try:
-                        self.ensure_region_valid()
-                    except ConnectionError as e:
-                        log(f"ERROR {e}；Anthropic 流量将 fail-closed，"
-                            "周期检测继续重试")
+                            self.validation_failure_reason = None
                     return
-            sync_system_tz(self.expected_tz, reason, extra)
+                log(f"WARNING 出口 IP 区域不合格（{why}），"
+                    "立即轮换回指定区域")
+                with self.session_lock:
+                    if self.validated_generation == generation:
+                        self.validated_generation = None
+                        self.validated_at = 0.0
+                self.validation_failure_reason = None
+                try:
+                    self.ensure_region_valid()
+                except ConnectionError as e:
+                    log(f"ERROR {e}；Anthropic 流量将 fail-closed，"
+                        "周期检测继续重试")
+                return
+            sync_process_tz(self.expected_tz, reason, extra)
 
     def tz_guard_loop(self):
         # 启动立即查一次实际 IP 并同步；之后每 30 分钟只做检测确认，
@@ -932,6 +1233,119 @@ class Forwarder:
             except Exception as e:
                 log(f"ERROR tz guard 异常（下轮重试）：{e}")
             time.sleep(1800)
+
+    def handle_http(self, client, first_head, first_rest):
+        """明文 HTTP 逐请求处理：连接上每一请求（含 keep-alive /
+        pipelined 后续请求）都重新解析并剥离代理/逐跳头，绝不
+        原样 relay 客户端字节。"""
+        reader = BufferedReader(client, first_rest)
+        head = first_head
+        up = None
+        up_reader = None
+        up_authority = None
+        try:
+            while True:
+                parts = head.split(b"\r\n")[0].decode(
+                    errors="replace").split()
+                if len(parts) != 3 or not parts[2].startswith("HTTP/"):
+                    client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                    return
+                method, target = parts[0].upper(), parts[1]
+                try:
+                    headers = parse_headers(head)
+                    content_length, chunked = header_framing(headers)
+                except ValueError:
+                    client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                    return
+                if any(n == "upgrade" for n, _, _ in headers):
+                    client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                    return
+                u = urlsplit(target)
+                if u.scheme not in ("http", "https") or not u.hostname \
+                        or u.username or u.password:
+                    client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                    return
+                try:
+                    port = u.port or (443 if u.scheme == "https" else 80)
+                except ValueError:
+                    client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                    return
+                host = normalize_host(u.hostname)
+                authority = f"[{host}]:{port}" if ":" in host \
+                    else f"{host}:{port}"
+                if up is None or authority != up_authority:
+                    if up is not None:
+                        up.close()
+                    up, urest = self.upstream(authority)
+                    up_reader = BufferedReader(up, urest)
+                    up_authority = authority
+                path = u.path or "/"
+                if u.query:
+                    path += "?" + u.query
+                client_close = any(
+                    n in ("connection", "proxy-connection")
+                    and "close" in [t.strip().lower()
+                                    for t in v.split(",")]
+                    for n, _, v in headers)
+                out = [f"{method} {path} HTTP/1.1".encode(),
+                       f"Host: {authority}".encode()]
+                out += sanitize_headers(headers)
+                if chunked:
+                    out.append(b"Transfer-Encoding: chunked")
+                elif content_length is not None:
+                    out.append(
+                        f"Content-Length: {content_length}".encode())
+                out.append(b"Connection: keep-alive")
+                up.sendall(b"\r\n".join(out) + b"\r\n\r\n")
+                forward_body(reader, up, content_length, chunked)
+                # 响应：跳过 1xx（101 已在请求侧拒绝 Upgrade）
+                while True:
+                    resp_head = up_reader.read_until(b"\r\n\r\n")
+                    status = parse_status_code(resp_head)
+                    if status is None:
+                        raise ConnectionError("上游响应状态行非法")
+                    if 100 <= status < 200:
+                        continue
+                    break
+                resp_headers = parse_headers(resp_head)
+                r_cl, r_chunked = header_framing(resp_headers)
+                up_close = any(
+                    n == "connection"
+                    and "close" in [t.strip().lower()
+                                    for t in v.split(",")]
+                    for n, _, v in resp_headers)
+                no_body = method == "HEAD" or status in (204, 304) \
+                    or 100 <= status < 200
+                status_line = resp_head.split(b"\r\n")[0]
+                out = [status_line] + sanitize_headers(resp_headers)
+                if not no_body and r_chunked:
+                    out.append(b"Transfer-Encoding: chunked")
+                elif not no_body and r_cl is not None:
+                    out.append(f"Content-Length: {r_cl}".encode())
+                reusable = not client_close and not up_close
+                out.append(b"Connection: keep-alive" if reusable
+                           else b"Connection: close")
+                client.sendall(b"\r\n".join(out) + b"\r\n\r\n")
+                if no_body:
+                    body_reusable = True
+                else:
+                    body_reusable = forward_body(
+                        up_reader, client, r_cl, r_chunked,
+                        until_eof=(r_cl is None and not r_chunked))
+                if not reusable or not body_reusable:
+                    return
+                # 下一请求：从同一 reader 读，重新走全部校验/剥离
+                client.settimeout(30)
+                try:
+                    head = reader.read_until(b"\r\n\r\n")
+                except EOFError:
+                    return
+        finally:
+            if up is not None:
+                try:
+                    up.close()
+                except Exception:
+                    pass
 
     def handle(self, client):
         up = None
@@ -959,28 +1373,9 @@ class Forwarder:
                 if rest:
                     up.sendall(rest)
             else:
-                u = urlsplit(target)
-                if u.scheme not in ("http", "https") or not u.hostname:
-                    # origin-form /path 等不转发，回 400
-                    client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
-                    return
-                host = normalize_host(u.hostname)
-                port = u.port or (443 if u.scheme == "https" else 80)
-                up, urest = self.upstream(f"{host}:{port}")
-                path = u.path or "/"
-                if u.query:
-                    path += "?" + u.query
-                lines = head.split(b"\r\n")
-                lines[0] = f"{method} {path} HTTP/1.1".encode()
-                # 去掉代理相关头，防 Proxy-Authorization 透传泄漏
-                lines = [lines[0]] + [
-                    ln for ln in lines[1:]
-                    if not ln.lower().startswith(
-                        (b"proxy-authorization:", b"proxy-connection:"))]
-                up.sendall(b"\r\n".join(lines) + b"\r\n\r\n" + rest)
+                self.handle_http(client, head, rest)
                 responded = True
-                if urest:
-                    client.sendall(urest)
+                return
             self.relay(client, up)
         except Exception as e:
             log(f"handle error: {e}")
@@ -1029,7 +1424,7 @@ class Forwarder:
                     pass
 
     def serve(self):
-        sync_system_tz(self.expected_tz, "启动校验",
+        sync_process_tz(self.expected_tz, "启动校验",
                        {"city": self.cfg["city"],
                         "country": self.cfg["country"]})
         threading.Thread(target=self.tz_guard_loop, daemon=True).start()
@@ -1048,10 +1443,13 @@ class Forwarder:
 
 def cli_check(with_geo):
     cfg = load_config()
-    result = {"expected_tz": cfg["tz"], "system_tz": system_tz(),
+    # 只查本进程 TZ（环境变量）；system_tz 仅作只读信息，不参与判定，
+    # 本工具从不修改全局系统时区。
+    result = {"expected_tz": cfg["tz"], "process_tz": process_tz(),
+              "system_tz": system_tz(),
               "city": cfg["city"], "country": cfg["country"],
               "max_distance_km": cfg["max_distance_km"]}
-    result["ok"] = result["system_tz"] == cfg["tz"]
+    result["ok"] = result["process_tz"] == canonical_tz(cfg["tz"])
     if with_geo:
         # 只读诊断：不绑端口、不轮换 session、不写任何状态文件
         fwd = object.__new__(Forwarder)
@@ -1085,7 +1483,8 @@ if __name__ == "__main__":
         sys.exit(cli_check(with_geo="--geo" in args))
     if "--sync-tz" in args:
         cfg = load_config()
-        ok = sync_system_tz(cfg["tz"], "手工同步",
+        # 只设置本进程 TZ（进程退出即失效）；forwarder 启动时会自动设置
+        ok = sync_process_tz(cfg["tz"], "手工同步（仅本进程）",
                             {"city": cfg["city"], "country": cfg["country"]})
         sys.exit(0 if ok else 1)
     Forwarder(int(args[0]) if args else 18080).serve()
