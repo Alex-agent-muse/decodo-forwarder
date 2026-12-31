@@ -9,7 +9,9 @@ import base64
 import importlib.util
 import json
 import os
+import socket
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -20,6 +22,9 @@ m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
 
+TEST_TOKEN = "Ab3dEf7hJk9mNp2qRs5tUv8wXy1zA4cE6gH8jK0m"
+
+
 def make_fwd(cfg_extra=None):
     cfg = {"user_prefix": "user-x-country-fr-city-paris",
            "fixed_user": None, "pw": "pw", "country": "fr",
@@ -28,7 +33,7 @@ def make_fwd(cfg_extra=None):
            "max_distance_km": 150.0, "egress": ("127.0.0.1", 3128),
            "egress_tls": False, "gateway": ("gate.decodo.com", 7000),
            "gateway_tls_servername": "gate.decodo.com",
-           "local_auth_token": "t" * 40, "max_connections": 4}
+           "local_auth_token": TEST_TOKEN, "max_connections": 4}
     if cfg_extra:
         cfg.update(cfg_extra)
     fwd = object.__new__(m.Forwarder)
@@ -44,7 +49,7 @@ PARIS_GEO = {"status": "success", "query": "203.0.113.9",
 
 
 LOCAL_AUTH = (b"Proxy-Authorization: Basic "
-              + base64.b64encode(b"local:" + b"t" * 40))
+              + base64.b64encode(b"local:" + TEST_TOKEN.encode()))
 
 
 class HostNormalizationTest(unittest.TestCase):
@@ -142,7 +147,7 @@ class GeoValidationTest(unittest.TestCase):
 class ConfigSafetyTest(unittest.TestCase):
     def _load(self, lines, mode=0o600):
         if "LOCAL_PROXY_TOKEN" not in lines:
-            lines += "LOCAL_PROXY_TOKEN=" + "t" * 40 + "\n"
+            lines += "LOCAL_PROXY_TOKEN=" + TEST_TOKEN + "\n"
         with tempfile.NamedTemporaryFile(
                 "w", suffix=".env", delete=False) as f:
             f.write(lines)
@@ -301,7 +306,7 @@ class HandleSafetyTest(unittest.TestCase):
         client, up = self._run_http([req1 + req2], [resp, resp])
         forwarded = b"".join(up.sent)
         self.assertNotIn(b"Proxy-Authorization", forwarded)
-        self.assertNotIn(base64.b64encode(b"local:" + b"t" * 40),
+        self.assertNotIn(base64.b64encode(b"local:" + TEST_TOKEN.encode()),
                          forwarded)
         self.assertNotIn(b"X-Hop", forwarded)
         self.assertNotIn(b"hop-value", forwarded)
@@ -580,22 +585,22 @@ class HeaderBoundaryTest(unittest.TestCase):
 class CallerAuthTest(unittest.TestCase):
     def test_basic_and_bearer(self):
         fwd = make_fwd()
-        basic = base64.b64encode(b"local:" + b"t" * 40).decode()
+        basic = base64.b64encode(b"local:" + TEST_TOKEN.encode()).decode()
         self.assertTrue(fwd.caller_authorized(
             [("proxy-authorization", b"", f"Basic {basic}")]))
         self.assertTrue(fwd.caller_authorized(
-            [("proxy-authorization", b"", "Bearer " + "t" * 40)]))
+            [("proxy-authorization", b"", "Bearer " + TEST_TOKEN)]))
         self.assertFalse(fwd.caller_authorized([]))
         self.assertFalse(fwd.caller_authorized(
             [("proxy-authorization", b"", "Bearer wrong")]))
-        wrong_user = base64.b64encode(b"root:" + b"t" * 40).decode()
+        wrong_user = base64.b64encode(b"root:" + TEST_TOKEN.encode()).decode()
         self.assertFalse(fwd.caller_authorized(
             [("proxy-authorization", b"", f"Basic {wrong_user}")]))
         self.assertFalse(fwd.caller_authorized(
             [("proxy-authorization", b"", "Basic !!!notb64!!!")]))
         self.assertFalse(fwd.caller_authorized(
-            [("proxy-authorization", b"", "Bearer " + "t" * 40),
-             ("proxy-authorization", b"", "Bearer " + "t" * 40)]))
+            [("proxy-authorization", b"", "Bearer " + TEST_TOKEN),
+             ("proxy-authorization", b"", "Bearer " + TEST_TOKEN)]))
 
     def test_unauthenticated_http_407_no_upstream(self):
         fwd = make_fwd()
@@ -651,6 +656,180 @@ class CallerAuthTest(unittest.TestCase):
         self.assertFalse(fwd._conn_slots.acquire(blocking=False))
         fwd._conn_slots.release()
         self.assertTrue(fwd._conn_slots.acquire(blocking=False))
+
+
+class RelayDeadlineTest(unittest.TestCase):
+    """Residual (1): relay must not disable timeouts / block forever."""
+
+    class RelaySock:
+        def __init__(self, recv_data=None, send_block=False):
+            self.recv_data = recv_data
+            self.send_block = send_block
+            self.timeouts = []
+            self.closed = False
+            self.sent = b""
+
+        def settimeout(self, t):
+            self.timeouts.append(t)
+
+        def recv(self, n):
+            return self.recv_data if self.recv_data is not None else b"x"
+
+        def send(self, data):
+            if self.send_block:
+                # peer never reads: block for the full socket timeout,
+                # then raise like a real timed-out send
+                t = self.timeouts[-1]
+                assert t is not None, "send with timeout disabled"
+                time.sleep(t)
+                raise socket.timeout("send timed out")
+            self.sent += bytes(data)
+            return len(data)
+
+        def shutdown(self, how):
+            pass
+
+        def close(self):
+            self.closed = True
+
+    def test_trickle_cannot_outlive_hard_deadline(self):
+        a = self.RelaySock()          # always readable, 1 byte each time
+        b = self.RelaySock(recv_data=b"")
+        select_timeouts = []
+
+        def fake_select(rlist, wlist, xlist, timeout):
+            select_timeouts.append(timeout)
+            return ([a], [], [])
+        start = time.monotonic()
+        with mock.patch.object(m.select, "select", fake_select):
+            m.Forwarder.relay(a, b, max_seconds=0.3, idle_seconds=60)
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 2.0)
+        self.assertTrue(a.closed and b.closed)
+        for t in a.timeouts + b.timeouts + select_timeouts:
+            self.assertIsNotNone(t)               # never disabled
+            self.assertLessEqual(t, 0.3 + 0.05)   # bounded by deadline
+
+    def test_blocked_send_bounded_by_deadline_and_slot_released(self):
+        a = self.RelaySock(recv_data=b"data")
+        b = self.RelaySock(recv_data=b"", send_block=True)
+        start = time.monotonic()
+        with mock.patch.object(m.select, "select",
+                               lambda r, w, x, t: ([a], [], [])):
+            m.Forwarder.relay(a, b, max_seconds=0.3, idle_seconds=60)
+        self.assertLess(time.monotonic() - start, 2.0)
+        self.assertTrue(a.closed and b.closed)
+        self.assertTrue(all(t is not None and t <= 0.35
+                            for t in b.timeouts))
+
+    def test_idle_relay_closes(self):
+        a, b = socket.socketpair()
+        start = time.monotonic()
+        m.Forwarder.relay(a, b, max_seconds=30, idle_seconds=0.2)
+        self.assertLess(time.monotonic() - start, 5.0)
+        self.assertEqual(a.fileno(), -1)
+        self.assertEqual(b.fileno(), -1)
+
+    def test_connection_slot_released_after_handle(self):
+        fwd = make_fwd({"max_connections": 1})
+        self.assertTrue(fwd._conn_slots.acquire(blocking=False))
+        fwd._handle_capped(FakeSock([]))  # EOF head -> error path
+        self.assertTrue(fwd._conn_slots.acquire(blocking=False))
+
+
+class LocalTokenStrengthTest(unittest.TestCase):
+    """Residual (2): non-ASCII / weak LOCAL_PROXY_TOKEN."""
+
+    WEAK = ["t" * 40,                 # length without strength
+            "ab" * 20,                # short period
+            "0123456789" * 4,         # repeated sequence
+            "0123456789abcdef" * 2,   # period-16 repeat
+            "\u00e9" * 40,            # non-ASCII
+            TEST_TOKEN[:20] + " " + TEST_TOKEN[20:],  # whitespace
+            "short"]
+
+    def test_weak_tokens_rejected_at_config_and_init(self):
+        load = ConfigSafetyTest()._load
+        for weak in self.WEAK:
+            with self.assertRaises(SystemExit, msg=repr(weak)):
+                load("DECODO_USER=u\nDECODO_PASS=p\n"
+                     f"LOCAL_PROXY_TOKEN={weak}\n")
+            with self.assertRaises(ValueError, msg=repr(weak)):
+                make_fwd({"local_auth_token": weak})
+
+    def test_strong_tokens_accepted(self):
+        self.assertIsNone(m.local_token_error(TEST_TOKEN))
+        self.assertIsNone(m.local_token_error(
+            "9f2c41a8b7e03d5c6a91f4b28e7d0c53a6f19b84"))  # hex
+        self.assertIsNone(m.local_token_error(
+            "dGVzdC10b2tlbi1mb3ItdGVzdHMtb25seS0xMjM0NTY="))  # base64
+
+    def test_non_ascii_presented_credential_rejected_not_raised(self):
+        fwd = make_fwd()
+        self.assertFalse(fwd.caller_authorized(
+            [("proxy-authorization", b"", "Bearer " + "\u00e9" * 40)]))
+        basic = base64.b64encode(
+            ("local:" + "\u00e9" * 40).encode("utf-8")).decode()
+        self.assertFalse(fwd.caller_authorized(
+            [("proxy-authorization", b"", f"Basic {basic}")]))
+        # and the real token still works both ways
+        self.assertTrue(fwd.caller_authorized(
+            [("proxy-authorization", b"", "Bearer " + TEST_TOKEN)]))
+
+
+class PartialResponseBoundaryTest(unittest.TestCase):
+    """Residual (3): no 502 appended after a partial HTTP response."""
+
+    REQ = (b"GET http://example.com/a HTTP/1.1\r\nHost: example.com"
+           b"\r\n" + LOCAL_AUTH + b"\r\n\r\n")
+
+    def _run_handle(self, client_chunks, up=None, up_error=None):
+        fwd = make_fwd()
+        client = FakeSock(client_chunks)
+        patcher = mock.patch.object(
+            m.Forwarder, "upstream",
+            side_effect=up_error) if up_error else mock.patch.object(
+            m.Forwarder, "upstream", return_value=(up, b""))
+        with patcher:
+            fwd.handle(client)
+        return b"".join(client.sent)
+
+    def test_partial_body_then_eof_no_trailing_502(self):
+        up = FakeSock([b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n"
+                       b"\r\nabc"])  # then EOF mid-body
+        sent = self._run_handle([self.REQ], up=up)
+        self.assertIn(b"200 OK", sent)
+        # response head already sent (body chunk buffered, then EOF):
+        # connection must close as-is, no second response appended
+        self.assertTrue(sent.endswith(b"\r\n\r\n"))
+        self.assertNotIn(b"502", sent)
+
+    def test_malformed_chunk_after_head_no_trailing_502(self):
+        up = FakeSock([b"HTTP/1.1 200 OK\r\n"
+                       b"Transfer-Encoding: chunked\r\n\r\nzz\r\n"])
+        sent = self._run_handle([self.REQ], up=up)
+        self.assertIn(b"200 OK", sent)
+        self.assertNotIn(b"502", sent)
+
+    def test_second_request_partial_no_trailing_502(self):
+        resp1 = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        resp2 = (b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n"
+                 b"\r\nabc")
+        up = FakeSock([resp1, resp2])
+        sent = self._run_handle([self.REQ + self.REQ], up=up)
+        self.assertEqual(sent.count(b"HTTP/1.1 200"), 2)
+        self.assertNotIn(b"502", sent)
+
+    def test_failure_before_any_response_still_502(self):
+        sent = self._run_handle(
+            [self.REQ], up_error=ConnectionError("upstream down"))
+        self.assertEqual(sent.count(b"502 Bad Gateway"), 1)
+        self.assertNotIn(b"200", sent)
+
+    def test_invalid_upstream_head_still_502(self):
+        up = FakeSock([b"garbage\r\n\r\n"])
+        sent = self._run_handle([self.REQ], up=up)
+        self.assertEqual(sent.count(b"502 Bad Gateway"), 1)
 
 
 if __name__ == "__main__":
