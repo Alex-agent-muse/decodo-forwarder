@@ -25,7 +25,9 @@ def make_fwd(cfg_extra=None):
            "fixed_user": None, "pw": "pw", "country": "fr",
            "city": "paris", "tz": "Europe/Paris",
            "session": "bridgeparis1", "anchor": (48.8566, 2.3522),
-           "max_distance_km": 150.0, "egress": ("127.0.0.1", 3128)}
+           "max_distance_km": 150.0, "egress": ("127.0.0.1", 3128),
+           "egress_tls": False, "gateway": ("gate.decodo.com", 7000),
+           "gateway_tls_servername": "gate.decodo.com"}
     if cfg_extra:
         cfg.update(cfg_extra)
     fwd = object.__new__(m.Forwarder)
@@ -66,7 +68,7 @@ class ValidationRaceTest(unittest.TestCase):
     def test_auth_uses_validated_snapshot(self):
         fwd = make_fwd()
         fwd.egress_geo = lambda: dict(PARIS_GEO)
-        with mock.patch.object(m, "sync_system_tz", return_value=True), \
+        with mock.patch.object(m, "sync_process_tz", return_value=True), \
                 mock.patch.object(m, "save_session_generation"):
             gen = fwd.ensure_region_valid()
             self.assertEqual(gen, 1)
@@ -102,7 +104,7 @@ class ValidationRaceTest(unittest.TestCase):
         bad = dict(PARIS_GEO, countryCode="DE", city="Berlin",
                    lat=52.52, lon=13.405, timezone="Europe/Berlin")
         fwd.egress_geo = lambda: dict(bad)
-        with mock.patch.object(m, "sync_system_tz", return_value=True), \
+        with mock.patch.object(m, "sync_process_tz", return_value=True), \
                 mock.patch.object(m, "save_session_generation"):
             with self.assertRaises(ConnectionError):
                 fwd.ensure_region_valid()
@@ -112,7 +114,7 @@ class ValidationRaceTest(unittest.TestCase):
     def test_tz_sync_failure_not_validated(self):
         fwd = make_fwd()
         fwd.egress_geo = lambda: dict(PARIS_GEO)
-        with mock.patch.object(m, "sync_system_tz", return_value=False):
+        with mock.patch.object(m, "sync_process_tz", return_value=False):
             with self.assertRaises(ConnectionError):
                 fwd.ensure_region_valid()
         self.assertIsNone(fwd.validated_generation)
@@ -151,6 +153,23 @@ class ConfigSafetyTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self._load("DECODO_USER=u\nDECODO_PASS=p\n", mode=0o644)
 
+    def test_env_symlink_refused(self):
+        # stat/read TOCTOU: open with O_NOFOLLOW + fstat on same fd
+        with tempfile.TemporaryDirectory() as d:
+            real = os.path.join(d, "real.env")
+            link = os.path.join(d, "link.env")
+            with open(real, "w") as f:
+                f.write("DECODO_USER=u\nDECODO_PASS=p\n")
+            os.chmod(real, 0o600)
+            os.symlink(real, link)
+            old = m.ENV_PATH
+            m.ENV_PATH = link
+            try:
+                with self.assertRaises(SystemExit):
+                    m.load_config()
+            finally:
+                m.ENV_PATH = old
+
     def test_missing_credentials_clean_exit(self):
         with self.assertRaises(SystemExit):
             self._load("DECODO_CITY=paris\n")
@@ -181,83 +200,288 @@ class ConfigSafetyTest(unittest.TestCase):
 
 
 class StatusMergeTest(unittest.TestCase):
-    def test_write_status_preserves_region_fields(self):
+    def test_write_status_drops_stale_region_evidence(self):
         with tempfile.TemporaryDirectory() as d:
             old = m.STATUS_PATH
             m.STATUS_PATH = os.path.join(d, "status.json")
             try:
-                m.write_status({"region_ok": True, "geo_ip": "1.2.3.4"})
+                m.write_status({"region_ok": True, "geo_ip": "1.2.3.4",
+                                "city": "paris", "ok": True})
                 m.write_status({"tz_ok": True})
                 data = json.load(open(m.STATUS_PATH))
-                self.assertEqual(data["geo_ip"], "1.2.3.4")
-                self.assertTrue(data["region_ok"])
+                # stale evidence must not be carried over as current
+                self.assertNotIn("geo_ip", data)
+                self.assertNotIn("region_ok", data)
+                self.assertNotIn("ok", data)
+                self.assertEqual(data["city"], "paris")  # non-volatile kept
+            finally:
+                m.STATUS_PATH = old
+
+    def test_write_status_non_object_old_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = m.STATUS_PATH
+            m.STATUS_PATH = os.path.join(d, "status.json")
+            try:
+                with open(m.STATUS_PATH, "w") as f:
+                    f.write('["not", "an", "object"]')
+                m.write_status({"tz_ok": True})
+                self.assertTrue(json.load(open(m.STATUS_PATH))["tz_ok"])
             finally:
                 m.STATUS_PATH = old
 
 
+class FakeSock:
+    """Scripted socket: recv returns queued chunks, then b''."""
+
+    def __init__(self, incoming=()):
+        self.incoming = list(incoming)
+        self.sent = []
+        self.closed = False
+
+    def settimeout(self, t):
+        pass
+
+    def recv(self, n):
+        if not self.incoming:
+            return b""
+        chunk = self.incoming.pop(0)
+        if len(chunk) > n:
+            self.incoming.insert(0, chunk[n:])
+            return chunk[:n]
+        return chunk
+
+    def sendall(self, data):
+        self.sent.append(data)
+
+    def shutdown(self, how):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
 class HandleSafetyTest(unittest.TestCase):
-    def _run_handle(self, request, upstream_result=None):
+    def _run_http(self, client_chunks, upstream_chunks):
         fwd = make_fwd()
-        sent = []
-
-        class FakeSock:
-            def __init__(self):
-                self.closed = False
-
-            def settimeout(self, t):
-                pass
-
-            def sendall(self, data):
-                sent.append(data)
-
-            def close(self):
-                self.closed = True
-
-        client = FakeSock()
-        up = FakeSock()
-        with mock.patch.object(m, "read_head",
-                               return_value=(request, b"")), \
-                mock.patch.object(
-                    m.Forwarder, "upstream",
-                    return_value=upstream_result or (up, b"")), \
-                mock.patch.object(m.Forwarder, "relay",
-                                  return_value=None):
-            fwd.handle(client)
-        return sent, client, up
+        client = FakeSock(client_chunks)
+        up = FakeSock(upstream_chunks)
+        with mock.patch.object(m.Forwarder, "upstream",
+                               return_value=(up, b"")):
+            head, rest = m.read_head(client)
+            fwd.handle_http(client, head, rest)
+        return client, up
 
     def test_origin_form_rejected_400(self):
-        sent, _, _ = self._run_handle(b"GET /path HTTP/1.1\r\nHost: x")
-        self.assertIn(b"400", sent[0])
+        client, up = self._run_http(
+            [b"GET /path HTTP/1.1\r\nHost: x\r\n\r\n"], [])
+        self.assertIn(b"400", b"".join(client.sent))
+        self.assertEqual(up.sent, [])
 
-    def test_proxy_headers_stripped(self):
-        captured = {}
-
-        def fake_upstream(self, target):
-            return self._up, b""
-        fwd = make_fwd()
-
-        class FakeSock:
-            def settimeout(self, t):
-                pass
-
-            def sendall(self, data):
-                captured.setdefault("sent", []).append(data)
-
-            def close(self):
-                pass
-        client, up = FakeSock(), FakeSock()
-        fwd._up = up
-        req = (b"GET http://example.com/a HTTP/1.1\r\nHost: example.com"
-               b"\r\nProxy-Authorization: Basic c2VjcmV0"
-               b"\r\nProxy-Connection: keep-alive")
-        with mock.patch.object(m, "read_head", return_value=(req, b"")), \
-                mock.patch.object(m.Forwarder, "upstream", fake_upstream), \
-                mock.patch.object(m.Forwarder, "relay",
-                                  return_value=None):
-            fwd.handle(client)
-        forwarded = b"".join(captured["sent"])
+    def test_proxy_headers_stripped_every_request(self):
+        # two keep-alive requests, both carrying proxy/hop headers,
+        # incl. a Connection-named header on the second request
+        req1 = (b"GET http://example.com/a HTTP/1.1\r\nHost: example.com"
+                b"\r\nProxy-Authorization: Basic c2VjcmV0"
+                b"\r\nProxy-Connection: keep-alive\r\n\r\n")
+        req2 = (b"POST http://example.com/b HTTP/1.1\r\nHost: example.com"
+                b"\r\nProxy-Authorization: Basic c2VjcmV0Mg=="
+                b"\r\nConnection: X-Hop, keep-alive"
+                b"\r\nX-Hop: hop-value"
+                b"\r\nContent-Length: 3\r\n\r\nabc")
+        resp = (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"
+                b"Proxy-Authenticate: Basic realm=x\r\n\r\nok")
+        client, up = self._run_http([req1 + req2], [resp, resp])
+        forwarded = b"".join(up.sent)
         self.assertNotIn(b"Proxy-Authorization", forwarded)
         self.assertNotIn(b"c2VjcmV0", forwarded)
+        self.assertNotIn(b"X-Hop", forwarded)
+        self.assertNotIn(b"hop-value", forwarded)
+        self.assertIn(b"GET /a HTTP/1.1", forwarded)
+        self.assertIn(b"POST /b HTTP/1.1", forwarded)
+        self.assertIn(b"abc", forwarded)
+        # response proxy header stripped too
+        self.assertNotIn(b"Proxy-Authenticate", b"".join(client.sent))
+
+    def test_chunked_body_and_trailer_stripped(self):
+        req = (b"POST http://example.com/c HTTP/1.1\r\nHost: example.com"
+               b"\r\nTransfer-Encoding: chunked\r\n\r\n"
+               b"3\r\nabc\r\n0\r\nProxy-Authorization: Basic eA==\r\n"
+               b"X-Trailer: keep\r\n\r\n")
+        resp = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        client, up = self._run_http([req], [resp])
+        forwarded = b"".join(up.sent)
+        self.assertIn(b"abc", forwarded)
+        self.assertNotIn(b"Proxy-Authorization", forwarded)
+        self.assertIn(b"X-Trailer: keep", forwarded)
+
+    def test_smuggling_framing_rejected(self):
+        for bad in [
+                b"POST http://example.com/ HTTP/1.1\r\nHost: e\r\n"
+                b"Content-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n",
+                b"POST http://example.com/ HTTP/1.1\r\nHost: e\r\n"
+                b"Content-Length: 3\r\nContent-Length: 4\r\n\r\n",
+                b"GET http://example.com/ HTTP/1.1\r\nHost: e\r\n"
+                b" folded\r\n\r\n",
+                b"GET http://example.com/ HTTP/1.1\r\nHost : e\r\n\r\n"]:
+            client, up = self._run_http([bad], [])
+            self.assertIn(b"400", b"".join(client.sent), bad)
+            self.assertEqual(up.sent, [], bad)
+
+
+class TlsEgressTest(unittest.TestCase):
+    def test_basic_only_after_tls_wrap(self):
+        fwd = make_fwd()
+        fwd.validated_generation = 1
+        fwd.validated_at = m.time.monotonic()
+        order = []
+        plain = FakeSock([b"HTTP/1.1 200 OK\r\n\r\n"])
+        tls_sock = FakeSock([b"HTTP/1.1 200 OK\r\n\r\n"])
+
+        def fake_connect_via(proxy, target, timeout=20,
+                             proxy_tls_servername=None):
+            order.append(("connect_via", target))
+            return plain, b""
+
+        def fake_tls_wrap(sock, servername, timeout=20):
+            order.append(("tls", servername))
+            self.assertEqual(plain.sent, [])  # nothing sent pre-TLS
+            return tls_sock
+        with mock.patch.object(m, "connect_via", fake_connect_via), \
+                mock.patch.object(m, "tls_wrap", fake_tls_wrap):
+            s, _ = fwd.decodo_connect("api.anthropic.com:443")
+        self.assertEqual(order[0][0], "connect_via")
+        self.assertEqual(order[1], ("tls", "gate.decodo.com"))
+        sent = b"".join(tls_sock.sent)
+        self.assertIn(b"Proxy-Authorization: Basic ", sent)
+        self.assertEqual(plain.sent, [])
+
+    def test_tls_failure_sends_no_basic(self):
+        fwd = make_fwd()
+        fwd.validated_generation = 1
+        fwd.validated_at = m.time.monotonic()
+        plain = FakeSock()
+        with mock.patch.object(
+                m, "connect_via", return_value=(plain, b"")), \
+                mock.patch.object(
+                    m, "tls_wrap",
+                    side_effect=m.ssl.SSLError("cert verify failed")):
+            with self.assertRaises(m.ssl.SSLError):
+                fwd.decodo_connect("api.anthropic.com:443")
+        self.assertEqual(plain.sent, [])  # fail-closed, no plaintext Basic
+
+    def test_connect_via_has_no_auth_parameter(self):
+        import inspect
+        self.assertNotIn("auth", inspect.signature(m.connect_via).parameters)
+
+    def test_config_rejects_plaintext_egress_and_tls_off(self):
+        load = ConfigSafetyTest()._load
+        base = "DECODO_USER=u\nDECODO_PASS=p\n"
+        with self.assertRaises(SystemExit):
+            load(base + "EGRESS_PROXY=203.0.113.1:3128\n")
+        with self.assertRaises(SystemExit):
+            load(base + "EGRESS_PROXY=http://127.0.0.1:3128\n")
+        with self.assertRaises(SystemExit):
+            load(base + "DECODO_GATEWAY_TLS=off\n")
+        with self.assertRaises(SystemExit):
+            load(base + "DECODO_ALLOW_PLAINTEXT_BASIC=1\n")
+        cfg = load(base + "EGRESS_PROXY=https://proxy.example.com:8443\n")
+        self.assertTrue(cfg["egress_tls"])
+        cfg = load(base + "EGRESS_PROXY=127.0.0.1:3128\n")
+        self.assertFalse(cfg["egress_tls"])
+
+
+class ProcessTzTest(unittest.TestCase):
+    def test_apply_process_tz_only_touches_environ(self):
+        old = os.environ.get("TZ")
+        try:
+            self.assertTrue(m.apply_process_tz("Europe/Paris"))
+            self.assertEqual(os.environ["TZ"], "Europe/Paris")
+            self.assertEqual(m.process_tz(), "Europe/Paris")
+            self.assertFalse(m.apply_process_tz("../../etc/passwd"))
+        finally:
+            if old is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old
+            if hasattr(m.time, "tzset"):
+                m.time.tzset()
+
+    def test_no_global_tz_mutation_code(self):
+        src = open(os.path.join(ROOT, "decodo_forwarder.py")).read()
+        for banned in ("timedatectl", "set_system_tz", "subprocess",
+                       "os.symlink", 'open("/etc/timezone", "w")'):
+            self.assertNotIn(banned, src)
+
+    def test_sync_ok_requires_explicit_region_ok(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = m.STATUS_PATH
+            m.STATUS_PATH = os.path.join(d, "status.json")
+            try:
+                with mock.patch.object(m, "apply_process_tz",
+                                       return_value=True), \
+                        mock.patch.object(m, "process_tz",
+                                          return_value="Europe/Paris"):
+                    m.sync_process_tz("Europe/Paris", "t", {})
+                    self.assertFalse(json.load(open(m.STATUS_PATH))["ok"])
+                    m.sync_process_tz("Europe/Paris", "t",
+                                      {"region_ok": True})
+                    self.assertTrue(json.load(open(m.STATUS_PATH))["ok"])
+                    m.sync_process_tz("Europe/Paris", "t",
+                                      {"region_ok": None})
+                    self.assertFalse(json.load(open(m.STATUS_PATH))["ok"])
+            finally:
+                m.STATUS_PATH = old
+
+
+class GuardValidatedOrderTest(unittest.TestCase):
+    def test_guard_tz_failure_does_not_refresh_validated(self):
+        fwd = make_fwd()
+        fwd.validated_generation = 1
+        fwd.validated_at = m.time.monotonic() - 1000
+        fwd.egress_geo = lambda: dict(PARIS_GEO)
+        with mock.patch.object(m, "sync_process_tz", return_value=False):
+            fwd.tz_guard_once(check_geo=True)
+        self.assertIsNone(fwd.validated_generation)
+
+    def test_guard_success_refreshes_after_sync(self):
+        fwd = make_fwd()
+        fwd.egress_geo = lambda: dict(PARIS_GEO)
+        with mock.patch.object(m, "sync_process_tz", return_value=True):
+            fwd.tz_guard_once(check_geo=True)
+        self.assertEqual(fwd.validated_generation, 1)
+        self.assertTrue(fwd._validated_fresh(1))
+
+    def test_guard_rotated_during_geo_discards_evidence(self):
+        fwd = make_fwd()
+
+        def geo_and_rotate():
+            with mock.patch.object(m, "save_session_generation"):
+                fwd.rotate_session(1, "test")
+            return dict(PARIS_GEO)
+        fwd.egress_geo = geo_and_rotate
+        seen = {}
+        with mock.patch.object(
+                m, "sync_process_tz",
+                side_effect=lambda tz, r, extra=None: seen.update(extra or {})
+                or True):
+            fwd.tz_guard_once(check_geo=True)
+        self.assertIsNone(seen["region_ok"])
+        self.assertIsNone(fwd.validated_generation)
+
+
+class NonObjectJsonTest(unittest.TestCase):
+    def test_session_state_non_object(self):
+        with tempfile.TemporaryDirectory() as d:
+            old = m.SESSION_STATE_PATH
+            m.SESSION_STATE_PATH = os.path.join(d, "s.json")
+            try:
+                for payload in ('[1,2]', '"x"', '42', 'null'):
+                    with open(m.SESSION_STATE_PATH, "w") as f:
+                        f.write(payload)
+                    self.assertEqual(
+                        m.load_session_generation("bridgeparis1"), 1)
+            finally:
+                m.SESSION_STATE_PATH = old
 
 
 if __name__ == "__main__":
