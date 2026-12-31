@@ -63,6 +63,7 @@ CONNECT 直接 502 "session has ended"，整个 sessionduration 内都如此。
 或任何全局系统状态，不影响同宿主其他应用。
 """
 import os, socket, base64, threading, select, sys, json, time, math
+import binascii, hmac
 import ipaddress
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -122,6 +123,17 @@ DEFAULT_MAX_DISTANCE_KM = 150.0
 MAX_SESSION_TRIES = 5  # 区域校验最多轮换试几个 session，仍不合格 fail-closed
 VALIDATION_TTL_SEC = 600  # validated 标记时效，过期必须重新查 geo
 VALIDATION_FAILURE_COOLDOWN_SEC = 20  # 校验失败负缓存，避免每连接打爆 geo
+# HTTP 消息边界硬上限（请求/响应/CONNECT 头统一适用，超限即拒绝，
+# 不把未终止的头块当完整消息接受）
+MAX_HEAD_BYTES = 16384
+MAX_HEADER_LINE_BYTES = 8192
+MAX_HEADER_COUNT = 100
+MAX_START_LINE_BYTES = 8192
+MAX_CHUNK_LINE_BYTES = 8192
+MAX_TRAILER_COUNT = 100
+MAX_REQUESTS_PER_CONNECTION = 100
+DEFAULT_MAX_CONNECTIONS = 64
+MAX_CONNECTION_SECONDS = 3600
 GEO_HOST = "ipapi.co"  # HTTPS geo 数据源（受认证传输，不用明文 HTTP）
 TZ_ALIASES = {"Asia/Calcutta": "Asia/Kolkata",
               "Europe/Kiev": "Europe/Kyiv"}
@@ -181,7 +193,7 @@ def load_env():
                 k = k.strip()
                 v = v.strip()
                 # 行尾注释：非凭据值去掉 " #..."；密码/用户名原样保留
-                if k not in ("DECODO_USER", "DECODO_PASS"):
+                if k not in ("DECODO_USER", "DECODO_PASS", "LOCAL_PROXY_TOKEN"):
                     v = re.split(r"\s+#", v, maxsplit=1)[0].strip()
                 env[k] = v.strip('"').strip("'")
     return env
@@ -386,6 +398,25 @@ def load_config():
     if max_distance_km > 500:
         log(f"WARNING DECODO_MAX_DISTANCE_KM={max_distance_km} 远大于"
             "缺省 150km，区域范围实际已放宽到大区级别。")
+    # 本地监听调用方认证：回环 != 已授权，同机任意用户/进程都能连
+    # 127.0.0.1。强制 LOCAL_PROXY_TOKEN（>=32 字符，存 0600 的
+    # decodo.env），客户端以 Proxy-Authorization: Basic
+    # base64("local:<token>") 或 Bearer <token> 出示；无 token 拒绝启动，
+    # 不提供免认证模式。
+    local_token = env.get("LOCAL_PROXY_TOKEN", "")
+    if len(local_token) < 32 or any(c.isspace() for c in local_token):
+        raise SystemExit(
+            "decodo.env 缺 LOCAL_PROXY_TOKEN 或过短（须 >=32 字符且无空白）："
+            "本地监听必须认证调用方，回环地址本身不构成授权，拒绝启动。")
+    try:
+        max_connections = int(env.get("DECODO_MAX_CONNECTIONS", "")
+                              or DEFAULT_MAX_CONNECTIONS)
+    except ValueError:
+        raise SystemExit("DECODO_MAX_CONNECTIONS 必须是整数，拒绝启动。")
+    if not (1 <= max_connections <= 256):
+        raise SystemExit(
+            f"DECODO_MAX_CONNECTIONS={max_connections} 不合理（须 1-256），"
+            "拒绝启动。")
     user = env.get("DECODO_USER", "").strip()
     pw = env.get("DECODO_PASS", "")
     if not user or not pw:
@@ -419,7 +450,9 @@ def load_config():
             "anchor": anchor, "max_distance_km": max_distance_km,
             "egress": egress, "egress_tls": egress_tls,
             "gateway": gateway,
-            "gateway_tls_servername": gateway_tls_servername}
+            "gateway_tls_servername": gateway_tls_servername,
+            "local_auth_token": local_token,
+            "max_connections": max_connections}
 
 def load_session_generation(base_session):
     """读持久化的 session generation；文件缺失/损坏/基名不符时从 1 开始
@@ -566,32 +599,72 @@ def sync_process_tz(expected_tz, reason, extra=None):
                       reason=reason, **extra))
     return ok
 
-def read_head(s, total_timeout=20):
+def read_head(s, total_timeout=20, limit=MAX_HEAD_BYTES):
+    """读完整头块：必须以 CRLFCRLF 终止且总长 <= limit。
+    EOF/超限/裸 LF 未终止一律抛 ConnectionError，绝不把未终止的
+    头块（含看似 200 的状态行）当完整消息接受。"""
     resp = b""
     deadline = time.monotonic() + total_timeout
-    while b"\r\n\r\n" not in resp and len(resp) < 16384:
+    while True:
+        idx = resp.find(b"\r\n\r\n")
+        if idx >= 0:
+            if idx + 4 > limit:
+                raise ConnectionError("响应头超过上限，拒绝接受")
+            return resp[:idx], resp[idx + 4:]
+        if len(resp) >= limit:
+            raise ConnectionError("响应头超过上限或未终止，拒绝接受")
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("读响应头总超时")
         s.settimeout(remaining)
-        c = s.recv(4096)
+        # 只读到上限+1，避免无界缓冲；恰达上限仍无终止符即拒绝
+        c = s.recv(min(4096, limit + 1 - len(resp)))
         if not c:
-            break
+            raise ConnectionError("连接在头块终止前关闭，拒绝接受未终止头")
         resp += c
-    head, _, rest = resp.partition(b"\r\n\r\n")
-    return head, rest
-
 
 def parse_status_code(head):
-    """严格解析状态行第二字段，子串匹配会误判（如 'HTTP/1.1 502 200'）。"""
-    parts = head.split(b"\r\n")[0].split()
-    if len(parts) >= 2 and parts[0].startswith(b"HTTP/"):
-        try:
-            return int(parts[1])
-        except ValueError:
-            return None
-    return None
+    """严格解析状态行：HTTP/1.0|1.1 SP 三位数字 [SP reason]。
+    子串匹配会误判（如 'HTTP/1.1 502 200'），格式不符返回 None。"""
+    line = head.split(b"\r\n")[0]
+    m = re.fullmatch(rb"HTTP/1\.[01] ([0-9]{3})(?: [^\r\n]*)?", line)
+    if not m:
+        return None
+    code = int(m.group(1))
+    return code if 100 <= code <= 599 else None
 
+
+def validate_head_block(head):
+    """头块统一边界校验：总长、起始行长、裸 CR/LF、控制字符。
+    head 不含终止 CRLFCRLF。"""
+    if len(head) + 4 > MAX_HEAD_BYTES:
+        raise ValueError("头块超过上限")
+    if b"\n" in head.replace(b"\r\n", b"") or \
+            b"\r" in head.replace(b"\r\n", b""):
+        raise ValueError("头块含裸 CR/LF")
+    lines = head.split(b"\r\n")
+    if not lines or not lines[0] or len(lines[0]) > MAX_START_LINE_BYTES:
+        raise ValueError("起始行缺失或过长")
+    if len(lines) - 1 > MAX_HEADER_COUNT:
+        raise ValueError("头数量超过上限")
+    for ln in lines:
+        if len(ln) > MAX_HEADER_LINE_BYTES:
+            raise ValueError("单行头超过上限")
+        if any(b < 0x20 and b != 0x09 or b == 0x7f for b in ln):
+            raise ValueError("头含控制字符")
+    return lines
+
+
+def parse_request_line(head):
+    """严格请求行：METHOD SP target SP HTTP/1.0|1.1，单空格分隔。"""
+    line = validate_head_block(head)[0]
+    m = re.fullmatch(rb"([!#$%&'*+\-.^_`|~0-9A-Za-z]+) ([^ \t]+) "
+                     rb"(HTTP/1\.[01])", line)
+    if not m:
+        raise ValueError("请求行非法")
+    return (m.group(1).decode("latin-1").upper(),
+            m.group(2).decode("latin-1"),
+            m.group(3).decode("latin-1"))
 
 def normalize_host(host):
     host = (host or "").strip().lower().rstrip(".")
@@ -645,6 +718,7 @@ def connect_via(proxy, target, timeout=20, proxy_tls_servername=None):
         req = f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n"
         s.sendall((req + "\r\n").encode())
         head, rest = read_head(s, total_timeout=timeout)
+        parse_headers(head)
         if parse_status_code(head) != 200:
             raise ConnectionError(
                 head.split(b"\r\n")[0].decode(errors="replace"))
@@ -666,32 +740,42 @@ _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 
 
 class BufferedReader:
-    """带初始缓冲的 socket 读器：pipelined 数据不丢失、逐请求解析。"""
+    """带初始缓冲的 socket 读器：pipelined 数据不丢失、逐请求解析。
+    read_until 的 limit 是分隔符前内容上限：恰达上限未见分隔符、
+    或分隔符落在上限之外，一律拒绝（不接受未终止/超限头块）。"""
 
     def __init__(self, sock, initial=b""):
         self.sock = sock
         self.buf = bytearray(initial)
 
-    def _fill(self):
-        chunk = self.sock.recv(65536)
+    def _fill(self, max_bytes=65536):
+        chunk = self.sock.recv(max_bytes)
         if not chunk:
             raise EOFError("连接已关闭")
         self.buf += chunk
 
-    def read_until(self, sep, limit=65536):
+    def read_until(self, sep, limit=MAX_HEAD_BYTES):
+        # limit 含分隔符在内的总上限（与 read_head 一致）
+        deadline = time.monotonic() + 30
         while True:
             idx = self.buf.find(sep)
             if idx >= 0:
+                if idx + len(sep) > limit:
+                    raise ValueError("头过大")
                 out = bytes(self.buf[:idx])
                 del self.buf[:idx + len(sep)]
                 return out
-            if len(self.buf) > limit:
-                raise ValueError("头过大")
-            self._fill()
+            if len(self.buf) >= limit:
+                raise ValueError("头过大或未终止")
+            if time.monotonic() > deadline:
+                raise TimeoutError("读头总超时")
+            self._fill(min(65536, limit + 1 - len(self.buf)))
 
     def read_exact(self, n):
+        if n < 0:
+            raise ValueError("负长度")
         while len(self.buf) < n:
-            self._fill()
+            self._fill(min(65536, n - len(self.buf)))
         out = bytes(self.buf[:n])
         del self.buf[:n]
         return out
@@ -703,18 +787,18 @@ class BufferedReader:
             return out
         return self.sock.recv(n)
 
-    def read_line(self, limit=8192):
-        return self.read_until(b"\r\n", limit=limit)
-
+    def read_line(self, limit=MAX_CHUNK_LINE_BYTES):
+        return self.read_until(b"\r\n", limit=limit + 2)
 
 def parse_headers(head):
-    """解析头块（不含起始行分隔后的空行）。拒绝折行、无冒号行、
-    冒号前空格（请求走私面）。返回 [(name_lower, raw_line, value)]。"""
-    lines = head.split(b"\r\n")
+    """解析头块。统一边界：validate_head_block（总长/行长/数量/
+    裸 CR/LF/控制字符）+ 拒绝折行、无冒号行、冒号前空格、
+    值内控制字符。空行不允许出现在头块内部。"""
+    lines = validate_head_block(head)
     headers = []
     for ln in lines[1:]:
         if not ln:
-            continue
+            raise ValueError("头块内部空行")
         if ln[:1] in (b" ", b"\t"):
             raise ValueError("折行头不接受")
         name, sep, value = ln.partition(b":")
@@ -723,10 +807,12 @@ def parse_headers(head):
         name_s = name.decode("latin-1")
         if not _HEADER_NAME_RE.match(name_s):
             raise ValueError(f"非法头名：{name_s!r}")
-        headers.append((name_s.lower(), ln,
-                        value.decode("latin-1").strip()))
+        value_s = value.decode("latin-1").strip(" \t")
+        if any(ord(c) < 0x20 and c != "\t" or ord(c) == 0x7f
+               for c in value_s):
+            raise ValueError("头值含控制字符")
+        headers.append((name_s.lower(), ln, value_s))
     return headers
-
 
 def header_framing(headers):
     """校验并返回 (content_length|None, chunked)。CL 与 TE 并存、
@@ -746,7 +832,7 @@ def header_framing(headers):
         for v in cls:
             for part in v.split(","):
                 part = part.strip()
-                if not part.isdigit():
+                if not re.fullmatch(r"[0-9]{1,19}", part):
                     raise ValueError(f"非法 Content-Length：{v!r}")
                 values.add(int(part))
         if len(values) != 1:
@@ -776,12 +862,9 @@ def forward_body(reader, writer, content_length, chunked,
         while True:
             size_line = reader.read_line()
             size_s = size_line.split(b";", 1)[0].strip()
-            try:
-                size = int(size_s, 16)
-            except ValueError:
+            if not re.fullmatch(rb"[0-9A-Fa-f]{1,16}", size_s):
                 raise ValueError(f"非法 chunk 大小：{size_line!r}")
-            if size < 0:
-                raise ValueError("chunk 大小为负")
+            size = int(size_s, 16)
             writer.sendall(size_line + b"\r\n")
             if size == 0:
                 # trailers 同样剥离代理/逐跳头
@@ -791,17 +874,22 @@ def forward_body(reader, writer, content_length, chunked,
                     if not ln:
                         break
                     trailers.append(ln)
+                    if len(trailers) > MAX_TRAILER_COUNT:
+                        raise ValueError("trailer 数量超过上限")
                 if trailers:
                     parsed = parse_headers(b"X\r\n" + b"\r\n".join(trailers))
                     for ln in sanitize_headers(parsed):
                         writer.sendall(ln + b"\r\n")
                 writer.sendall(b"\r\n")
                 return True
-            remaining = size + 2  # 数据 + CRLF
+            remaining = size
             while remaining > 0:
                 data = reader.read_exact(min(remaining, 65536))
                 writer.sendall(data)
                 remaining -= len(data)
+            if reader.read_exact(2) != b"\r\n":
+                raise ValueError("chunk 数据后缺 CRLF，消息边界非法")
+            writer.sendall(b"\r\n")
     if content_length is not None:
         remaining = content_length
         while remaining > 0:
@@ -834,14 +922,54 @@ class Forwarder:
         self.validation_failed_at = 0.0
         self.validation_failure_reason = None
         self.generation = load_session_generation(cfg["session"])
+        token = cfg.get("local_auth_token") or ""
+        if len(token) < 32:
+            raise ValueError(
+                "local_auth_token 缺失或过短：本地监听必须认证调用方")
+        self.local_auth_token = token
+        self.max_connections = int(
+            cfg.get("max_connections") or DEFAULT_MAX_CONNECTIONS)
+        if not (1 <= self.max_connections <= 256):
+            raise ValueError("max_connections 须 1-256")
+        self._conn_slots = threading.BoundedSemaphore(
+            self.max_connections)
 
     def __init__(self, port=18080):
         self.init_state(load_config())
         self.srv = socket.socket()
         self.srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.srv.bind(("127.0.0.1", port))
-        self.srv.listen(50)
+        self.srv.listen(self.max_connections)
         self.port = port
+
+    def caller_authorized(self, headers):
+        """本地调用方认证：恰一个 Proxy-Authorization，Basic
+        base64("local:<token>") 或 Bearer <token>，常数时间比较。
+        回环来源不构成授权，未认证一律拒绝（407）。"""
+        values = [v for n, _, v in headers
+                  if n == "proxy-authorization"]
+        if len(values) != 1:
+            return False
+        scheme, _, cred = values[0].partition(" ")
+        cred = cred.strip()
+        if scheme.lower() == "bearer":
+            return hmac.compare_digest(cred, self.local_auth_token)
+        if scheme.lower() != "basic" or not cred:
+            return False
+        try:
+            decoded = base64.b64decode(cred, validate=True).decode()
+        except (binascii.Error, UnicodeDecodeError, ValueError):
+            return False
+        user, sep, password = decoded.partition(":")
+        return bool(sep) and user == "local" and hmac.compare_digest(
+            password, self.local_auth_token)
+
+    @staticmethod
+    def _send_407(client):
+        client.sendall(
+            b"HTTP/1.1 407 Proxy Authentication Required\r\n"
+            b'Proxy-Authenticate: Basic realm="decodo-forwarder"\r\n'
+            b"Content-Length: 0\r\nConnection: close\r\n\r\n")
 
     def session_name(self, generation):
         # generation 1 用基名本身（兼容历史 session），之后加 -g<N> 后缀
@@ -1055,6 +1183,7 @@ class Forwarder:
                        f"{self.auth_header(generation)}\r\n\r\n")
                 s.sendall(req.encode())
                 head, rest = read_head(s)
+                parse_headers(head)
             except BaseException:
                 if s is not None:
                     s.close()
@@ -1111,7 +1240,10 @@ class Forwarder:
                 if not chunk:
                     break
                 data += chunk
-            head, _, body = data.partition(b"\r\n\r\n")
+            head, sep, body = data.partition(b"\r\n\r\n")
+            if not sep or len(head) + 4 > MAX_HEAD_BYTES:
+                raise GeoTransientError("geo 响应头未终止或超过上限")
+            validate_head_block(head)
             code = parse_status_code(head)
             if code != 200:
                 raise GeoTransientError(f"geo 数据源 HTTP {code}")
@@ -1240,22 +1372,25 @@ class Forwarder:
         原样 relay 客户端字节。"""
         reader = BufferedReader(client, first_rest)
         head = first_head
+        request_count = 0
         up = None
         up_reader = None
         up_authority = None
         try:
             while True:
-                parts = head.split(b"\r\n")[0].decode(
-                    errors="replace").split()
-                if len(parts) != 3 or not parts[2].startswith("HTTP/"):
+                request_count += 1
+                if request_count > MAX_REQUESTS_PER_CONNECTION:
                     client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
                     return
-                method, target = parts[0].upper(), parts[1]
                 try:
+                    method, target, _version = parse_request_line(head)
                     headers = parse_headers(head)
                     content_length, chunked = header_framing(headers)
                 except ValueError:
                     client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                    return
+                if not self.caller_authorized(headers):
+                    self._send_407(client)
                     return
                 if any(n == "upgrade" for n, _, _ in headers):
                     client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
@@ -1298,9 +1433,14 @@ class Forwarder:
                 out.append(b"Connection: keep-alive")
                 up.sendall(b"\r\n".join(out) + b"\r\n\r\n")
                 forward_body(reader, up, content_length, chunked)
-                # 响应：跳过 1xx（101 已在请求侧拒绝 Upgrade）
+                # 响应：跳过 1xx（101 已在请求侧拒绝 Upgrade），数量有上限
+                interim = 0
                 while True:
-                    resp_head = up_reader.read_until(b"\r\n\r\n")
+                    interim += 1
+                    if interim > 10:
+                        raise ConnectionError("上游 1xx 响应过多")
+                    resp_head = up_reader.read_until(
+                        b"\r\n\r\n", limit=MAX_HEAD_BYTES)
                     status = parse_status_code(resp_head)
                     if status is None:
                         raise ConnectionError("上游响应状态行非法")
@@ -1337,8 +1477,12 @@ class Forwarder:
                 # 下一请求：从同一 reader 读，重新走全部校验/剥离
                 client.settimeout(30)
                 try:
-                    head = reader.read_until(b"\r\n\r\n")
+                    head = reader.read_until(
+                        b"\r\n\r\n", limit=MAX_HEAD_BYTES)
                 except EOFError:
+                    return
+                except (ValueError, TimeoutError):
+                    client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
                     return
         finally:
             if up is not None:
@@ -1353,12 +1497,21 @@ class Forwarder:
         try:
             client.settimeout(30)
             head, rest = read_head(client, total_timeout=30)
-            parts = head.split(b"\r\n")[0].decode(errors="replace").split()
-            if len(parts) < 2:
+            try:
+                method, target, _version = parse_request_line(head)
+                headers = parse_headers(head)
+                content_length, chunked = header_framing(headers)
+            except ValueError:
                 client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
                 return
-            method, target = parts[0].upper(), parts[1]
+            if not self.caller_authorized(headers):
+                self._send_407(client)
+                responded = True
+                return
             if method == "CONNECT":
+                if chunked or content_length not in (None, 0):
+                    client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                    return
                 try:
                     parse_authority(target)
                 except ValueError:
@@ -1385,19 +1538,21 @@ class Forwarder:
                 except Exception:
                     pass
         finally:
-            for s in (client, up):
-                if s is not None:
+            for s_ in (client, up):
+                if s_ is not None:
                     try:
-                        s.close()
+                        s_.close()
                     except Exception:
                         pass
-
     @staticmethod
     def relay(a, b):
         a.settimeout(None)
         b.settimeout(None)
+        deadline = time.monotonic() + MAX_CONNECTION_SECONDS
         try:
             while True:
+                if time.monotonic() > deadline:
+                    break
                 r, _, _ = select.select([a, b], [], [], 300)
                 if not r:
                     break
@@ -1423,6 +1578,12 @@ class Forwarder:
                 except Exception:
                     pass
 
+    def _handle_capped(self, client):
+        try:
+            self.handle(client)
+        finally:
+            self._conn_slots.release()
+
     def serve(self):
         sync_process_tz(self.expected_tz, "启动校验",
                        {"city": self.cfg["city"],
@@ -1438,8 +1599,17 @@ class Forwarder:
                 log(f"ERROR accept 失败（{e}），短暂退避后继续")
                 time.sleep(0.5)
                 continue
-            threading.Thread(target=self.handle, args=(client,),
-                             daemon=True).start()
+            if not self._conn_slots.acquire(blocking=False):
+                try:
+                    client.sendall(
+                        b"HTTP/1.1 503 Service Unavailable\r\n"
+                        b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+                except OSError:
+                    pass
+                client.close()
+                continue
+            threading.Thread(target=self._handle_capped,
+                             args=(client,), daemon=True).start()
 
 def cli_check(with_geo):
     cfg = load_config()
