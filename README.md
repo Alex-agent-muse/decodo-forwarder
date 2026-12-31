@@ -8,11 +8,15 @@ the datacenter IP.
 
 ## Why
 
-- **System timezone follows the residential exit.** The VM system
-  timezone must match the timezone of the residential IP Claude egresses
-  from. On IP rotation the timezone is re-checked and synced
-  immediately; a 30-minute script-only guard (zero model tokens) keeps
-  confirming it.
+- **Process timezone follows the residential exit.** The forwarder
+  sets only its own `TZ` environment variable (plus `tzset()`) to the
+  timezone of the residential IP Claude egresses from; it never
+  modifies `/etc/localtime` or any global system state, so other apps
+  on the host are unaffected. On IP rotation the timezone is
+  re-checked and synced immediately; a 30-minute script-only guard
+  (zero model tokens) keeps confirming it. The guard refreshes the
+  validated marker only after a successful timezone sync, and stale
+  region evidence is never carried over in the status file.
 - **Rotated IPs must stay in the configured region.** Every new
   session is geo-checked through its own exit (HTTPS geo source)
   before it may carry Anthropic traffic: country must match, distance
@@ -52,7 +56,11 @@ Built-in cities: paris, san_francisco, los_angeles, new_york, london,
 tokyo, singapore, hong_kong, sydney.
 
 Other options: `DECODO_SESSION`, `DECODO_MAX_DISTANCE_KM`,
-`EGRESS_PROXY=host:port` (non-Anthropic egress, default `127.0.0.1:3128`).
+`EGRESS_PROXY` (default `127.0.0.1:3128`; plaintext egress is allowed
+only on loopback — a non-loopback egress must be written
+`https://host:port` so the hop to the egress proxy itself is TLS),
+`DECODO_GATEWAY=host:port` (default `gate.decodo.com:7000`, must
+support TLS) and `DECODO_GATEWAY_TLS_SERVERNAME`.
 
 ## Run
 
@@ -64,8 +72,10 @@ python3 decodo_forwarder.py --sync-tz
 
 State (`tz-sync-status.json`, `decodo-session.json`) is written next to
 the script; `DECODO_OPS_DIR` / `DECODO_ENV_FILE` override locations.
-Run it under systemd with `Restart=always` so timezone sync and region
-checks recover automatically after a VM reboot.
+Run it under systemd with `Restart=always` so process-timezone sync
+and region checks recover automatically after a restart. Note
+`--sync-tz` only sets the timezone of that short-lived process; the
+forwarder applies it to itself at startup and on every validation.
 
 ## Tests
 
@@ -80,8 +90,22 @@ MIT
 ## Security notes / config contract
 
 - `decodo.env` must be a regular file, mode `0600`, owned by the
-  running user; anything else is refused at startup. Missing file or
-  missing `DECODO_USER`/`DECODO_PASS` exits cleanly without a traceback.
+  running user; symlinks are refused (`O_NOFOLLOW`, checks run on the
+  opened fd, so there is no stat/read race). Missing file or missing
+  `DECODO_USER`/`DECODO_PASS` exits cleanly without a traceback.
+- **Basic auth is never sent in plaintext.** The gateway CONNECT
+  (with `Proxy-Authorization: Basic`) happens only inside a
+  certificate-verified TLS connection to the gateway; if the gateway
+  does not support TLS or verification fails, the forwarder fails
+  closed and sends no credentials. Config that tries to disable this
+  (`DECODO_GATEWAY_TLS=off`, `DECODO_ALLOW_PLAINTEXT_BASIC=1`, a
+  plaintext non-loopback `EGRESS_PROXY`) is refused at startup.
+- Plain-HTTP proxying parses every request on a connection
+  (including keep-alive/pipelined follow-ups) and strips proxy and
+  hop-by-hop headers — including headers named by `Connection` and
+  chunk trailers — before forwarding; ambiguous framing
+  (Content-Length + Transfer-Encoding, conflicting lengths, folded
+  headers) is rejected.
 - Inline comments (`KEY=value  # note`) are stripped for non-credential
   keys only; credential values are never truncated.
 - City names are normalized (`San Francisco`, `san-francisco`,
@@ -92,9 +116,9 @@ MIT
   the session duration expires.
 - `--check-tz --geo` is read-only: it never rotates sessions or writes
   state, and exits 1 when geo cannot be confirmed.
-- Residual risks, stated plainly: the Decodo gateway CONNECT uses
-  Basic auth over the local egress proxy (keep that egress trusted and
-  local), and timezone sync modifies global system state
-  (`/etc/localtime`), affecting other apps on the host. Deploy only
-  where you are authorized to do both, with a real region and within
-  the services' terms.
+- Residual risks, stated plainly: a loopback plaintext egress hop
+  still sees CONNECT target metadata (never the Basic credentials,
+  which are inside TLS to the gateway), and the process timezone
+  only affects this process and children it spawns. Deploy only
+  where you are authorized, with a real region and within the
+  services' terms.
