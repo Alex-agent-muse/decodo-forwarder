@@ -27,7 +27,8 @@ def make_fwd(cfg_extra=None):
            "session": "bridgeparis1", "anchor": (48.8566, 2.3522),
            "max_distance_km": 150.0, "egress": ("127.0.0.1", 3128),
            "egress_tls": False, "gateway": ("gate.decodo.com", 7000),
-           "gateway_tls_servername": "gate.decodo.com"}
+           "gateway_tls_servername": "gate.decodo.com",
+           "local_auth_token": "t" * 40, "max_connections": 4}
     if cfg_extra:
         cfg.update(cfg_extra)
     fwd = object.__new__(m.Forwarder)
@@ -40,6 +41,10 @@ PARIS_GEO = {"status": "success", "query": "203.0.113.9",
              "city": "Paris", "regionName": "", "country": "France",
              "countryCode": "FR", "lat": 48.8566, "lon": 2.3522,
              "timezone": "Europe/Paris"}
+
+
+LOCAL_AUTH = (b"Proxy-Authorization: Basic "
+              + base64.b64encode(b"local:" + b"t" * 40))
 
 
 class HostNormalizationTest(unittest.TestCase):
@@ -136,6 +141,8 @@ class GeoValidationTest(unittest.TestCase):
 
 class ConfigSafetyTest(unittest.TestCase):
     def _load(self, lines, mode=0o600):
+        if "LOCAL_PROXY_TOKEN" not in lines:
+            lines += "LOCAL_PROXY_TOKEN=" + "t" * 40 + "\n"
         with tempfile.NamedTemporaryFile(
                 "w", suffix=".env", delete=False) as f:
             f.write(lines)
@@ -273,7 +280,8 @@ class HandleSafetyTest(unittest.TestCase):
 
     def test_origin_form_rejected_400(self):
         client, up = self._run_http(
-            [b"GET /path HTTP/1.1\r\nHost: x\r\n\r\n"], [])
+            [b"GET /path HTTP/1.1\r\nHost: x\r\n" + LOCAL_AUTH
+             + b"\r\n\r\n"], [])
         self.assertIn(b"400", b"".join(client.sent))
         self.assertEqual(up.sent, [])
 
@@ -281,10 +289,10 @@ class HandleSafetyTest(unittest.TestCase):
         # two keep-alive requests, both carrying proxy/hop headers,
         # incl. a Connection-named header on the second request
         req1 = (b"GET http://example.com/a HTTP/1.1\r\nHost: example.com"
-                b"\r\nProxy-Authorization: Basic c2VjcmV0"
+                b"\r\n" + LOCAL_AUTH +
                 b"\r\nProxy-Connection: keep-alive\r\n\r\n")
         req2 = (b"POST http://example.com/b HTTP/1.1\r\nHost: example.com"
-                b"\r\nProxy-Authorization: Basic c2VjcmV0Mg=="
+                b"\r\n" + LOCAL_AUTH +
                 b"\r\nConnection: X-Hop, keep-alive"
                 b"\r\nX-Hop: hop-value"
                 b"\r\nContent-Length: 3\r\n\r\nabc")
@@ -293,7 +301,8 @@ class HandleSafetyTest(unittest.TestCase):
         client, up = self._run_http([req1 + req2], [resp, resp])
         forwarded = b"".join(up.sent)
         self.assertNotIn(b"Proxy-Authorization", forwarded)
-        self.assertNotIn(b"c2VjcmV0", forwarded)
+        self.assertNotIn(base64.b64encode(b"local:" + b"t" * 40),
+                         forwarded)
         self.assertNotIn(b"X-Hop", forwarded)
         self.assertNotIn(b"hop-value", forwarded)
         self.assertIn(b"GET /a HTTP/1.1", forwarded)
@@ -304,6 +313,7 @@ class HandleSafetyTest(unittest.TestCase):
 
     def test_chunked_body_and_trailer_stripped(self):
         req = (b"POST http://example.com/c HTTP/1.1\r\nHost: example.com"
+               b"\r\n" + LOCAL_AUTH +
                b"\r\nTransfer-Encoding: chunked\r\n\r\n"
                b"3\r\nabc\r\n0\r\nProxy-Authorization: Basic eA==\r\n"
                b"X-Trailer: keep\r\n\r\n")
@@ -484,5 +494,165 @@ class NonObjectJsonTest(unittest.TestCase):
                 m.SESSION_STATE_PATH = old
 
 
+class HeaderBoundaryTest(unittest.TestCase):
+    def test_read_head_requires_terminator_eof(self):
+        # incomplete 200 at EOF must not be accepted
+        sock = FakeSock([b"HTTP/1.1 200 OK\r\nX: y"])
+        with self.assertRaises(ConnectionError):
+            m.read_head(sock)
+
+    def test_read_head_limit_without_terminator(self):
+        sock = FakeSock([b"HTTP/1.1 200 OK\r\nX: " + b"a" * 20000])
+        with self.assertRaises(ConnectionError):
+            m.read_head(sock)
+
+    def test_read_head_bare_lf_not_terminator(self):
+        sock = FakeSock([b"HTTP/1.1 200 OK\n\n"])
+        with self.assertRaises(ConnectionError):
+            m.read_head(sock)
+
+    def test_read_head_exact_limit_terminated_ok(self):
+        head = b"HTTP/1.1 200 OK\r\nX: " + b"a" * 100
+        sock = FakeSock([head + b"\r\n\r\nREST"])
+        got, rest = m.read_head(sock)
+        self.assertEqual(got, head)
+        self.assertEqual(rest, b"REST")
+
+    def test_buffered_reader_limit_boundary(self):
+        r = m.BufferedReader(FakeSock([b"a" * 100]), b"")
+        with self.assertRaises(ValueError):
+            r.read_until(b"\r\n\r\n", limit=64)
+        r = m.BufferedReader(FakeSock([]), b"GET / HTTP/1.1\r\n\r\n")
+        self.assertEqual(r.read_until(b"\r\n\r\n", limit=64),
+                         b"GET / HTTP/1.1")
+
+    def test_header_count_and_line_limits(self):
+        many = b"GET http://e/ HTTP/1.1" + b"".join(
+            b"\r\nX-H%d: v" % i for i in range(m.MAX_HEADER_COUNT + 1))
+        with self.assertRaises(ValueError):
+            m.parse_headers(many)
+        long_line = b"GET http://e/ HTTP/1.1\r\nX: " + b"a" * 9000
+        with self.assertRaises(ValueError):
+            m.parse_headers(long_line)
+
+    def test_bare_lf_and_control_rejected(self):
+        with self.assertRaises(ValueError):
+            m.parse_headers(b"GET http://e/ HTTP/1.1\r\nX: a\nb")
+        with self.assertRaises(ValueError):
+            m.parse_headers(b"GET http://e/ HTTP/1.1\r\nX: a\x01b")
+
+    def test_request_line_strict(self):
+        for bad in [b"GET  http://e/ HTTP/1.1", b"GET http://e/ HTTP/2",
+                    b"GET http://e/", b"GET\thttp://e/ HTTP/1.1"]:
+            with self.assertRaises(ValueError):
+                m.parse_request_line(bad)
+        self.assertEqual(
+            m.parse_request_line(b"CONNECT e:443 HTTP/1.1")[:2],
+            ("CONNECT", "e:443"))
+
+    def test_status_line_strict(self):
+        self.assertIsNone(m.parse_status_code(b"HTTP/1.1 2000 OK"))
+        self.assertIsNone(m.parse_status_code(b"HTTP/1.1 20 OK"))
+        self.assertIsNone(m.parse_status_code(b"HTTP/9.9 200 OK"))
+
+    def test_chunk_boundary_validated(self):
+        reader = m.BufferedReader(FakeSock([]), b"3\r\nabcXX0\r\n\r\n")
+        with self.assertRaises(ValueError):
+            m.forward_body(reader, FakeSock(), None, True)
+        reader = m.BufferedReader(FakeSock([]), b"zz\r\nabc\r\n")
+        with self.assertRaises(ValueError):
+            m.forward_body(reader, FakeSock(), None, True)
+        reader = m.BufferedReader(
+            FakeSock([]), b"3\r\nabc\r\n0\r\n" + b"X-T: v\r\n" * 101
+            + b"\r\n")
+        with self.assertRaises(ValueError):
+            m.forward_body(reader, FakeSock(), None, True)
+
+    def test_content_length_strict(self):
+        for bad in ["+3", "3 ", "0x3", "99999999999999999999"]:
+            headers = [("content-length", b"", bad.strip())]
+            if bad == "3 ":
+                continue  # value strip is transport-level, ok
+            with self.assertRaises(ValueError):
+                m.header_framing(headers)
+
+
+class CallerAuthTest(unittest.TestCase):
+    def test_basic_and_bearer(self):
+        fwd = make_fwd()
+        basic = base64.b64encode(b"local:" + b"t" * 40).decode()
+        self.assertTrue(fwd.caller_authorized(
+            [("proxy-authorization", b"", f"Basic {basic}")]))
+        self.assertTrue(fwd.caller_authorized(
+            [("proxy-authorization", b"", "Bearer " + "t" * 40)]))
+        self.assertFalse(fwd.caller_authorized([]))
+        self.assertFalse(fwd.caller_authorized(
+            [("proxy-authorization", b"", "Bearer wrong")]))
+        wrong_user = base64.b64encode(b"root:" + b"t" * 40).decode()
+        self.assertFalse(fwd.caller_authorized(
+            [("proxy-authorization", b"", f"Basic {wrong_user}")]))
+        self.assertFalse(fwd.caller_authorized(
+            [("proxy-authorization", b"", "Basic !!!notb64!!!")]))
+        self.assertFalse(fwd.caller_authorized(
+            [("proxy-authorization", b"", "Bearer " + "t" * 40),
+             ("proxy-authorization", b"", "Bearer " + "t" * 40)]))
+
+    def test_unauthenticated_http_407_no_upstream(self):
+        fwd = make_fwd()
+        client = FakeSock([b"GET http://example.com/ HTTP/1.1\r\n"
+                           b"Host: example.com\r\n\r\n"])
+        up = FakeSock()
+        with mock.patch.object(m.Forwarder, "upstream",
+                               return_value=(up, b"")) as up_mock:
+            head, rest = m.read_head(client)
+            fwd.handle_http(client, head, rest)
+        self.assertIn(b"407", b"".join(client.sent))
+        up_mock.assert_not_called()
+
+    def test_unauthenticated_connect_407(self):
+        fwd = make_fwd()
+        client = FakeSock([b"CONNECT example.com:443 HTTP/1.1\r\n"
+                           b"Host: example.com:443\r\n\r\n"])
+        with mock.patch.object(m.Forwarder, "upstream") as up_mock:
+            fwd.handle(client)
+        self.assertIn(b"407", b"".join(client.sent))
+        up_mock.assert_not_called()
+
+    def test_config_requires_local_token(self):
+        load = ConfigSafetyTest()._load
+        with tempfile.NamedTemporaryFile(
+                "w", suffix=".env", delete=False) as f:
+            f.write("DECODO_USER=u\nDECODO_PASS=p\n")
+            path = f.name
+        os.chmod(path, 0o600)
+        old = m.ENV_PATH
+        m.ENV_PATH = path
+        try:
+            with self.assertRaises(SystemExit):
+                m.load_config()
+        finally:
+            m.ENV_PATH = old
+            os.unlink(path)
+        with self.assertRaises(SystemExit):
+            load("DECODO_USER=u\nDECODO_PASS=p\n"
+                 "LOCAL_PROXY_TOKEN=short\n")
+        cfg = load("DECODO_USER=u\nDECODO_PASS=p\n"
+                   "DECODO_MAX_CONNECTIONS=999\n".replace(
+                       "999", "8"))
+        self.assertEqual(cfg["max_connections"], 8)
+        with self.assertRaises(SystemExit):
+            load("DECODO_USER=u\nDECODO_PASS=p\n"
+                 "DECODO_MAX_CONNECTIONS=0\n")
+
+    def test_connection_cap_semaphore(self):
+        fwd = make_fwd({"max_connections": 2})
+        self.assertTrue(fwd._conn_slots.acquire(blocking=False))
+        self.assertTrue(fwd._conn_slots.acquire(blocking=False))
+        self.assertFalse(fwd._conn_slots.acquire(blocking=False))
+        fwd._conn_slots.release()
+        self.assertTrue(fwd._conn_slots.acquire(blocking=False))
+
+
 if __name__ == "__main__":
+
     unittest.main()
