@@ -133,7 +133,33 @@ MAX_CHUNK_LINE_BYTES = 8192
 MAX_TRAILER_COUNT = 100
 MAX_REQUESTS_PER_CONNECTION = 100
 DEFAULT_MAX_CONNECTIONS = 64
-MAX_CONNECTION_SECONDS = 3600
+MAX_CONNECTION_SECONDS = 3600  # CONNECT relay 硬截止（总时长）
+RELAY_IDLE_SECONDS = 300  # relay 无数据空闲上限（先到者关连接）
+# 本地 token 强度：长度不等于强度。只接受 ASCII token 字符集
+# （hex/base64/base64url 均可），且须有足够多不同字符、不是短
+# 周期重复串；非 ASCII 一律拒绝启动（也避免 compare_digest 对
+# 非 ASCII str 抛 TypeError 把认证失败变成 502）。
+LOCAL_TOKEN_MIN_LEN = 32
+LOCAL_TOKEN_MIN_DISTINCT = 12
+_LOCAL_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+/=-]+$")
+
+
+def local_token_error(token):
+    """校验 LOCAL_PROXY_TOKEN 强度，合格返回 None，否则返回原因。
+    拒绝：过短、非 ASCII/空白/非法字符、不同字符太少（如全同一
+    字符）、短周期重复串（如 ababab…、0123456789 循环）。"""
+    if not isinstance(token, str) or len(token) < LOCAL_TOKEN_MIN_LEN:
+        return f"须 >={LOCAL_TOKEN_MIN_LEN} 字符"
+    if not _LOCAL_TOKEN_RE.match(token):
+        return "须为 ASCII token 字符（字母/数字/._~+/=-），无空白"
+    if len(set(token)) < LOCAL_TOKEN_MIN_DISTINCT:
+        return (f"不同字符须 >={LOCAL_TOKEN_MIN_DISTINCT} 个"
+                "（长度不等于强度，请用随机生成的 token）")
+    for period in range(1, 17):
+        unit = token[:period]
+        if (unit * (len(token) // period + 1))[:len(token)] == token:
+            return "不得是短周期重复串（请用随机生成的 token）"
+    return None
 GEO_HOST = "ipapi.co"  # HTTPS geo 数据源（受认证传输，不用明文 HTTP）
 TZ_ALIASES = {"Asia/Calcutta": "Asia/Kolkata",
               "Europe/Kiev": "Europe/Kyiv"}
@@ -399,14 +425,16 @@ def load_config():
         log(f"WARNING DECODO_MAX_DISTANCE_KM={max_distance_km} 远大于"
             "缺省 150km，区域范围实际已放宽到大区级别。")
     # 本地监听调用方认证：回环 != 已授权，同机任意用户/进程都能连
-    # 127.0.0.1。强制 LOCAL_PROXY_TOKEN（>=32 字符，存 0600 的
-    # decodo.env），客户端以 Proxy-Authorization: Basic
-    # base64("local:<token>") 或 Bearer <token> 出示；无 token 拒绝启动，
-    # 不提供免认证模式。
+    # 127.0.0.1。强制 LOCAL_PROXY_TOKEN（强度见 local_token_error：
+    # >=32 个 ASCII token 字符、不同字符足够多、非重复串，存 0600
+    # 的 decodo.env），客户端以 Proxy-Authorization: Basic
+    # base64("local:<token>") 或 Bearer <token> 出示；无/弱 token
+    # 拒绝启动，不提供免认证模式。
     local_token = env.get("LOCAL_PROXY_TOKEN", "")
-    if len(local_token) < 32 or any(c.isspace() for c in local_token):
+    token_err = local_token_error(local_token)
+    if token_err:
         raise SystemExit(
-            "decodo.env 缺 LOCAL_PROXY_TOKEN 或过短（须 >=32 字符且无空白）："
+            f"decodo.env 缺 LOCAL_PROXY_TOKEN 或不合格（{token_err}）："
             "本地监听必须认证调用方，回环地址本身不构成授权，拒绝启动。")
     try:
         max_connections = int(env.get("DECODO_MAX_CONNECTIONS", "")
@@ -923,9 +951,11 @@ class Forwarder:
         self.validation_failure_reason = None
         self.generation = load_session_generation(cfg["session"])
         token = cfg.get("local_auth_token") or ""
-        if len(token) < 32:
+        token_err = local_token_error(token)
+        if token_err:
             raise ValueError(
-                "local_auth_token 缺失或过短：本地监听必须认证调用方")
+                f"local_auth_token 缺失或不合格（{token_err}）："
+                "本地监听必须认证调用方")
         self.local_auth_token = token
         self.max_connections = int(
             cfg.get("max_connections") or DEFAULT_MAX_CONNECTIONS)
@@ -952,17 +982,22 @@ class Forwarder:
             return False
         scheme, _, cred = values[0].partition(" ")
         cred = cred.strip()
+        # 一律按 bytes 比较：compare_digest 对含非 ASCII 的 str 抛
+        # TypeError，那会把认证失败变成外层 502 而非干净拒绝（407）。
+        # presented 的非 ASCII 凭据直接判不通过，绝不抛异常。
+        expected = self.local_auth_token.encode("ascii")
         if scheme.lower() == "bearer":
-            return hmac.compare_digest(cred, self.local_auth_token)
+            return hmac.compare_digest(
+                cred.encode("utf-8", "surrogatepass"), expected)
         if scheme.lower() != "basic" or not cred:
             return False
         try:
-            decoded = base64.b64decode(cred, validate=True).decode()
-        except (binascii.Error, UnicodeDecodeError, ValueError):
+            decoded = base64.b64decode(cred, validate=True)
+        except (binascii.Error, ValueError):
             return False
-        user, sep, password = decoded.partition(":")
-        return bool(sep) and user == "local" and hmac.compare_digest(
-            password, self.local_auth_token)
+        user, sep, password = decoded.partition(b":")
+        return bool(sep) and user == b"local" and hmac.compare_digest(
+            password, expected)
 
     @staticmethod
     def _send_407(client):
@@ -1366,7 +1401,7 @@ class Forwarder:
                 log(f"ERROR tz guard 异常（下轮重试）：{e}")
             time.sleep(1800)
 
-    def handle_http(self, client, first_head, first_rest):
+    def handle_http(self, client, first_head, first_rest, progress=None):
         """明文 HTTP 逐请求处理：连接上每一请求（含 keep-alive /
         pipelined 后续请求）都重新解析并剥离代理/逐跳头，绝不
         原样 relay 客户端字节。"""
@@ -1376,34 +1411,47 @@ class Forwarder:
         up = None
         up_reader = None
         up_authority = None
+        if progress is None:
+            progress = {}
+
+        def send_client(data):
+            # 标记本请求响应已开始：一旦写出任何响应字节，后续异常
+            # 只能关连接，绝不能再追加一个 502 破坏消息边界。
+            progress["response_started"] = True
+            client.sendall(data)
+
         try:
             while True:
+                # 新请求头已在手、本请求尚未写任何响应字节：此后
+                # 异常时外层可安全回 502 作为本请求的响应。
+                progress["response_started"] = False
                 request_count += 1
                 if request_count > MAX_REQUESTS_PER_CONNECTION:
-                    client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                    send_client(b"HTTP/1.1 400 Bad Request\r\n\r\n")
                     return
                 try:
                     method, target, _version = parse_request_line(head)
                     headers = parse_headers(head)
                     content_length, chunked = header_framing(headers)
                 except ValueError:
-                    client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                    send_client(b"HTTP/1.1 400 Bad Request\r\n\r\n")
                     return
                 if not self.caller_authorized(headers):
+                    progress["response_started"] = True
                     self._send_407(client)
                     return
                 if any(n == "upgrade" for n, _, _ in headers):
-                    client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                    send_client(b"HTTP/1.1 400 Bad Request\r\n\r\n")
                     return
                 u = urlsplit(target)
                 if u.scheme not in ("http", "https") or not u.hostname \
                         or u.username or u.password:
-                    client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                    send_client(b"HTTP/1.1 400 Bad Request\r\n\r\n")
                     return
                 try:
                     port = u.port or (443 if u.scheme == "https" else 80)
                 except ValueError:
-                    client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                    send_client(b"HTTP/1.1 400 Bad Request\r\n\r\n")
                     return
                 host = normalize_host(u.hostname)
                 authority = f"[{host}]:{port}" if ":" in host \
@@ -1465,7 +1513,7 @@ class Forwarder:
                 reusable = not client_close and not up_close
                 out.append(b"Connection: keep-alive" if reusable
                            else b"Connection: close")
-                client.sendall(b"\r\n".join(out) + b"\r\n\r\n")
+                send_client(b"\r\n".join(out) + b"\r\n\r\n")
                 if no_body:
                     body_reusable = True
                 else:
@@ -1482,7 +1530,7 @@ class Forwarder:
                 except EOFError:
                     return
                 except (ValueError, TimeoutError):
-                    client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                    send_client(b"HTTP/1.1 400 Bad Request\r\n\r\n")
                     return
         finally:
             if up is not None:
@@ -1493,7 +1541,10 @@ class Forwarder:
 
     def handle(self, client):
         up = None
-        responded = False
+        # progress/response_started：本请求是否已向客户端写出任何
+        # 响应字节。已写出（含部分响应）后异常只能关连接，绝不
+        # 追加 502——那会把第二个响应拼进第一个响应体，破坏边界。
+        progress = {"response_started": False}
         try:
             client.settimeout(30)
             head, rest = read_head(client, total_timeout=30)
@@ -1502,38 +1553,42 @@ class Forwarder:
                 headers = parse_headers(head)
                 content_length, chunked = header_framing(headers)
             except ValueError:
+                progress["response_started"] = True
                 client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
                 return
             if not self.caller_authorized(headers):
+                progress["response_started"] = True
                 self._send_407(client)
-                responded = True
                 return
             if method == "CONNECT":
                 if chunked or content_length not in (None, 0):
+                    progress["response_started"] = True
                     client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
                     return
                 try:
                     parse_authority(target)
                 except ValueError:
+                    progress["response_started"] = True
                     client.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
                     return
                 up, urest = self.upstream(target)
+                progress["response_started"] = True
                 client.sendall(
                     b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                responded = True
                 if urest:
                     client.sendall(urest)
                 if rest:
                     up.sendall(rest)
             else:
-                self.handle_http(client, head, rest)
-                responded = True
+                self.handle_http(client, head, rest, progress)
                 return
             self.relay(client, up)
         except Exception as e:
             log(f"handle error: {e}")
-            if not responded:
+            if not progress["response_started"]:
+                # 本请求尚无任何响应字节：502 是合法的唯一响应。
                 try:
+                    client.settimeout(5)
                     client.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
                 except Exception:
                     pass
@@ -1544,23 +1599,39 @@ class Forwarder:
                         s_.close()
                     except Exception:
                         pass
+
     @staticmethod
-    def relay(a, b):
-        a.settimeout(None)
-        b.settimeout(None)
-        deadline = time.monotonic() + MAX_CONNECTION_SECONDS
+    def relay(a, b, max_seconds=None, idle_seconds=None):
+        """双向 relay，硬截止 + 空闲上限，绝不无限阻塞。
+
+        每个阻塞操作（select/recv/send）的 timeout 都不超过距硬
+        截止的剩余时间，send 逐块复核截止；对端不读导致 send
+        阻塞、或数据细水长流，都不能越过 max_seconds。任一方向
+        EOF/超时/异常即关两端返回，连接槽位随 _handle_capped
+        的 finally 释放。"""
+        if max_seconds is None:
+            max_seconds = MAX_CONNECTION_SECONDS
+        if idle_seconds is None:
+            idle_seconds = RELAY_IDLE_SECONDS
+        deadline = time.monotonic() + max_seconds
         try:
             while True:
-                if time.monotonic() > deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     break
-                r, _, _ = select.select([a, b], [], [], 300)
+                r, _, _ = select.select(
+                    [a, b], [], [], min(idle_seconds, remaining))
                 if not r:
-                    break
+                    break  # 空闲超时或已达硬截止
                 for s in r:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return
+                    s.settimeout(min(remaining, idle_seconds))
                     try:
                         data = s.recv(65536)
                     except Exception:
-                        data = b""
+                        return
                     peer = b if s is a else a
                     if not data:
                         try:
@@ -1568,7 +1639,19 @@ class Forwarder:
                         except Exception:
                             pass
                         return
-                    peer.sendall(data)
+                    view = memoryview(data)
+                    while view:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return
+                        peer.settimeout(min(remaining, idle_seconds))
+                        try:
+                            sent = peer.send(view)
+                        except Exception:
+                            return
+                        if sent <= 0:
+                            return
+                        view = view[sent:]
         except Exception:
             pass
         finally:
