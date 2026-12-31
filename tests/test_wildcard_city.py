@@ -21,7 +21,7 @@ def load_cfg(env_lines):
     with tempfile.NamedTemporaryFile(
             "w", suffix=".env", delete=False) as f:
         f.write("DECODO_USER=testuser\nDECODO_PASS=testpass\n"
-                "LOCAL_PROXY_TOKEN=" + "t" * 40 + "\n")
+                "LOCAL_PROXY_TOKEN=Ab3dEf7hJk9mNp2qRs5tUv8wXy1zA4cE6gH8jK0m\n")
         f.write(env_lines)
         path = f.name
     old = fwd_mod.ENV_PATH
