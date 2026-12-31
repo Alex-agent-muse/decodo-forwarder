@@ -107,8 +107,14 @@ MIT
 - **Local caller authentication is mandatory.** Loopback is not
   authorization: any local user, process, or container sharing the
   network namespace can reach 127.0.0.1. `LOCAL_PROXY_TOKEN`
-  (>= 32 characters, in the 0600 `decodo.env`) must be configured or
-  the forwarder refuses to start; there is no unauthenticated mode.
+  (in the 0600 `decodo.env`) must be configured or the forwarder
+  refuses to start; there is no unauthenticated mode. Length is not
+  strength: the token must be at least 32 ASCII token characters
+  (hex/base64/base64url alphabet, no whitespace, no non-ASCII) with
+  at least 12 distinct characters and not a short-period repetition
+  (`aaaa…`, `abab…`, `0123456789` repeated are all refused) — use a
+  randomly generated token, e.g. `openssl rand -hex 24`. A presented
+  credential containing non-ASCII is rejected (407), never an error.
   Clients present it on every request (CONNECT and each plain-HTTP
   request, including keep-alive follow-ups) as
   `Proxy-Authorization: Basic base64("local:<token>")` (standard
@@ -128,7 +134,13 @@ MIT
   CR/LF or control characters, strict request/status lines,
   digit-only Content-Length, and chunked bodies with validated
   chunk-size lines, trailing CRLF after each chunk, and capped
-  trailers.
+  trailers. If an upstream fails mid-response, the connection is
+  closed as-is: a 502 is only ever sent when no response bytes for
+  that request have been written yet, never appended after a partial
+  response. CONNECT relays have a hard one-hour deadline and a
+  300-second idle limit; every blocking relay operation is bounded
+  by the time remaining to the deadline, so a peer that stops reading
+  (or trickles data) cannot hold a connection slot past it.
 - Plain-HTTP proxying parses every request on a connection
   (including keep-alive/pipelined follow-ups) and strips proxy and
   hop-by-hop headers — including headers named by `Connection` and
