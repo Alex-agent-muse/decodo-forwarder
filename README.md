@@ -43,6 +43,7 @@ all follow:
 DECODO_USER=<base user, no targeting params>
 DECODO_PASS=<password>
 DECODO_CITY=san_francisco
+LOCAL_PROXY_TOKEN=<at least 32 random characters>
 ```
 
 That yields `country-us`, `America/Los_Angeles`, a San Francisco region
@@ -56,6 +57,9 @@ Built-in cities: paris, san_francisco, los_angeles, new_york, london,
 tokyo, singapore, hong_kong, sydney.
 
 Other options: `DECODO_SESSION`, `DECODO_MAX_DISTANCE_KM`,
+`DECODO_MAX_CONNECTIONS` (default 64, range 1-256; connections beyond
+the cap get 503, each connection is capped at 100 plain-HTTP requests
+and one hour),
 `EGRESS_PROXY` (default `127.0.0.1:3128`; plaintext egress is allowed
 only on loopback — a non-loopback egress must be written
 `https://host:port` so the hop to the egress proxy itself is TLS),
@@ -100,6 +104,31 @@ MIT
   closed and sends no credentials. Config that tries to disable this
   (`DECODO_GATEWAY_TLS=off`, `DECODO_ALLOW_PLAINTEXT_BASIC=1`, a
   plaintext non-loopback `EGRESS_PROXY`) is refused at startup.
+- **Local caller authentication is mandatory.** Loopback is not
+  authorization: any local user, process, or container sharing the
+  network namespace can reach 127.0.0.1. `LOCAL_PROXY_TOKEN`
+  (>= 32 characters, in the 0600 `decodo.env`) must be configured or
+  the forwarder refuses to start; there is no unauthenticated mode.
+  Clients present it on every request (CONNECT and each plain-HTTP
+  request, including keep-alive follow-ups) as
+  `Proxy-Authorization: Basic base64("local:<token>")` (standard
+  proxy-auth form, e.g. `http://local:<token>@127.0.0.1:18080`) or
+  `Bearer <token>`; comparison is constant-time, unauthenticated
+  requests get 407 and never reach an upstream, and the header is
+  stripped before forwarding. The token authenticates possession of
+  the secret only — it does not identify a process or user, and the
+  local hop itself is not encrypted, so deploy on a single-user host
+  or isolated network namespace, never publish/forward the port
+  beyond loopback, and rotate the token if it may have leaked.
+- **Header/message boundaries are strict and uniform** for client
+  requests, upstream responses, and CONNECT heads: a head block must
+  end with CRLFCRLF within 16 KiB (an unterminated head at EOF or at
+  the limit — even one starting `HTTP/1.1 200` — is rejected, never
+  accepted), at most 100 headers of at most 8 KiB per line, no bare
+  CR/LF or control characters, strict request/status lines,
+  digit-only Content-Length, and chunked bodies with validated
+  chunk-size lines, trailing CRLF after each chunk, and capped
+  trailers.
 - Plain-HTTP proxying parses every request on a connection
   (including keep-alive/pipelined follow-ups) and strips proxy and
   hop-by-hop headers — including headers named by `Connection` and
@@ -116,9 +145,18 @@ MIT
   the session duration expires.
 - `--check-tz --geo` is read-only: it never rotates sessions or writes
   state, and exits 1 when geo cannot be confirmed.
-- Residual risks, stated plainly: a loopback plaintext egress hop
-  still sees CONNECT target metadata (never the Basic credentials,
-  which are inside TLS to the gateway), and the process timezone
-  only affects this process and children it spawns. Deploy only
-  where you are authorized, with a real region and within the
-  services' terms.
+- Residual risks, stated plainly: the loopback plaintext egress
+  exception is retained, and it is an exception, not encryption.
+  That hop exposes CONNECT target metadata (host:port), timing, and
+  volume to the local egress process and to anyone able to observe
+  loopback traffic on the host (e.g. root / CAP_NET_RAW); it never
+  carries the Decodo Basic credentials, which are inside TLS to the
+  gateway. Credential TLS protection is therefore not full-link
+  encryption: it protects the Basic credentials on the
+  egress-to-gateway leg only. End-to-end confidentiality of target
+  traffic still depends on the target connection itself (HTTPS via
+  CONNECT); plain-HTTP proxying content is visible to every hop.
+  The process timezone only affects this process and children it
+  spawns. Real-certificate/real-transport behaviour is covered by
+  mock tests only, not live evidence. Deploy only where you are
+  authorized, with a real region and within the services' terms.
